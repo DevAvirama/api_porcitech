@@ -51,27 +51,62 @@ ARUCO_DICTIONARIES = [
 ]
 
 
-def _resolve_calibration_path() -> Path:
-    cfg_path = settings.CAMERA_CALIBRATION_PATH
-    if os.path.isabs(cfg_path):
-        return Path(cfg_path)
+# O2: en producción CAMERA_CALIBRATION_PATH apunta a un volumen propio
+# (/app/calibracion/calibracion_camara.json) para que la calibración sobreviva a recrear el
+# contenedor sin montar nada sobre weights/ (best.pt y el modelo XGBoost viajan en la imagen).
+# Si el volumen aún está vacío, se lee la copia de la imagen; las escrituras van siempre a
+# la ruta configurada.
+RUTA_CALIBRACION_RESPALDO = "weights/calibracion_camara.json"
+
+
+def _ruta_absoluta(ruta: str) -> Path:
+    if os.path.isabs(ruta):
+        return Path(ruta)
     backend_root = Path(__file__).resolve().parent.parent.parent
-    return backend_root / cfg_path
+    return backend_root / ruta
+
+
+def _resolve_calibration_path() -> Path:
+    """Ruta de la calibración vigente: donde se escribe y lo primero que se lee."""
+    return _ruta_absoluta(settings.CAMERA_CALIBRATION_PATH or RUTA_CALIBRACION_RESPALDO)
+
+
+def rutas_lectura_calibracion() -> List[Path]:
+    """Orden de lectura: la ruta configurada y, si es otra, la copia de `weights/` de la imagen."""
+    rutas = [_resolve_calibration_path()]
+    respaldo = _ruta_absoluta(RUTA_CALIBRACION_RESPALDO)
+    if respaldo not in rutas:
+        rutas.append(respaldo)
+    return rutas
+
+
+def _leer_calibracion(calib_path: Path) -> Optional[Dict[str, Any]]:
+    if not calib_path.exists():
+        return None
+    try:
+        with open(calib_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        ppc = float(data.get("pixels_per_cm_base1280", 0) or 0)
+        if isinstance(data, dict) and ppc > 0:
+            return data
+    except Exception as exc:
+        logger.warning("No se pudo leer calibración persistente %s: %s", calib_path, exc)
+    return None
 
 
 def cargar_calibracion_persistente() -> Optional[Dict[str, Any]]:
-    """Carga los parámetros persistidos de calibración métrica ArUco desde disco."""
-    calib_path = _resolve_calibration_path()
+    """Carga la calibración métrica ArUco (ruta configurada; si falta, la copia de la imagen)."""
     with _CALIBRATION_LOCK:
-        if calib_path.exists():
-            try:
-                with open(calib_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                ppc = float(data.get("pixels_per_cm_base1280", 0) or 0)
-                if isinstance(data, dict) and ppc > 0:
-                    return data
-            except Exception as exc:
-                logger.warning("No se pudo leer calibración persistente %s: %s", calib_path, exc)
+        for indice, calib_path in enumerate(rutas_lectura_calibracion()):
+            data = _leer_calibracion(calib_path)
+            if data is not None:
+                if indice > 0:
+                    logger.info(
+                        "Calibración leída del respaldo de la imagen %s (aún no hay archivo en %s).",
+                        calib_path,
+                        _resolve_calibration_path(),
+                    )
+                return data
     return None
 
 
@@ -82,7 +117,7 @@ def guardar_calibracion_persistente(
     resolucion: str,
     diccionario: str = "DICT_4X4_100",
 ) -> Dict[str, Any]:
-    """Persiste atómicamente la calibración métrica ArUco en weights/calibracion_camara.json."""
+    """Persiste atómicamente la calibración métrica ArUco en CAMERA_CALIBRATION_PATH (volumen en producción)."""
     calib_path = _resolve_calibration_path()
     calib_path.parent.mkdir(parents=True, exist_ok=True)
     datos = {

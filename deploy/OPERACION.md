@@ -1,4 +1,4 @@
-# Operación: respaldos e inventario de tokens
+# Operación: respaldos, calibración de la cámara e inventario de tokens
 
 Scripts para la VM de producción (Linux, `docker compose -f docker-compose.prod.yml`).
 Trabajan sobre los contenedores por nombre, igual en `docker-compose.prod.yml` y en
@@ -27,7 +27,7 @@ Genera, con permisos 600 (el respaldo contiene hashes de contraseñas):
 | `porcitech_db_<UTC>.dump` | `pg_dump -Fc` hecho **dentro** del contenedor (mismas versiones de cliente y servidor), verificado con `pg_restore --list`. |
 | `….dump.sha256` | Suma de verificación. |
 | `….txt` | Imagen y versión de PostgreSQL y **TimescaleDB**, y conteo de filas de cada tabla. `restaurar_bd.sh` lo necesita. |
-| `….calibracion_camara.json` | `weights/calibracion_camara.json` de la API. Hoy vive dentro del contenedor y **se pierde al reconstruir la imagen**. |
+| `….calibracion_camara.json` | Calibración de la cámara de la API: `CAMERA_CALIBRATION_PATH` (volumen `porcitech_calibracion`, desde O2) o, si no existe, `weights/calibracion_camara.json`. |
 
 `pg_dump` muestra avisos `there are circular foreign-key constraints` sobre tablas
 internas de TimescaleDB: son esperados.
@@ -51,6 +51,37 @@ administrador:
 scp 'porcitech:/home/azureuser/respaldos/porcitech_db_*' ./respaldos-porcitech/
 cd respaldos-porcitech && sha256sum -c porcitech_db_<UTC>.dump.sha256
 ```
+
+## Calibración de la cámara en volumen (O2)
+
+Desde la Ola 1 la API guarda `calibracion_camara.json` en el volumen `porcitech_calibracion`,
+montado en `/app/calibracion` (`CAMERA_CALIBRATION_PATH=/app/calibracion/calibracion_camara.json`).
+No se monta nada sobre `/app/weights`: `best.pt` y el modelo XGBoost siguen viajando en la imagen.
+Si el volumen está vacío, la API lee la copia de `weights/` que trae la imagen; la primera
+calibración nueva ya se escribe en el volumen.
+
+### Migración única (antes de recrear `porcitech-api` con el compose nuevo)
+
+Hasta O2 la calibración vivía en la capa escribible del contenedor y se perdía al recrearlo.
+Con los compose ya actualizados en la VM, y **con el contenedor antiguo todavía en marcha**,
+desde la raíz del despliegue, un solo comando la copia al volumen (lo crea con las etiquetas
+de Compose):
+
+```bash
+docker cp porcitech-api:/app/weights/calibracion_camara.json - | docker compose -f docker-compose.prod.yml run --rm --no-deps -T --entrypoint tar api -xf - -C /app/calibracion
+```
+
+Comprobarlo y, después, recrear la API:
+
+```bash
+docker compose -f docker-compose.prod.yml run --rm --no-deps --entrypoint cat api /app/calibracion/calibracion_camara.json
+docker compose -f docker-compose.prod.yml up -d --build api
+docker exec porcitech-api curl -s http://127.0.0.1:8000/health   # "aruco_calibration_loaded": true
+```
+
+Si el contenedor antiguo ya no tiene el archivo, no hace falta copiar nada: la imagen trae
+`weights/calibracion_camara.json` con la misma escala que producción (6.6 px/cm base 1280,
+calibrada el 2026-11-09) y se usa hasta la próxima calibración.
 
 ## Restauración (prueba o recuperación)
 
@@ -108,8 +139,8 @@ Solo tras restaurar con el script **y** revisar los datos:
    ALTER DATABASE porcitech_db RENAME TO porcitech_db_anterior_<fecha>;
    ALTER DATABASE porcitech_restaurada_<fecha> RENAME TO porcitech_db;
    ```
-4. Si hubo calibración en el respaldo:
-   `docker cp respaldos/porcitech_db_<UTC>.calibracion_camara.json porcitech-api:/app/weights/calibracion_camara.json`
+4. Si hubo calibración en el respaldo (va al volumen, O2):
+   `docker cp respaldos/porcitech_db_<UTC>.calibracion_camara.json porcitech-api:/app/calibracion/calibracion_camara.json`
 5. Arrancar la API: `docker compose -f docker-compose.prod.yml start api` y revisar
    `docker compose -f docker-compose.prod.yml logs -f api`.
    **Ojo:** al arrancar, `scripts/init_db.py` vuelve a ejecutar `init.sql` sobre la base.

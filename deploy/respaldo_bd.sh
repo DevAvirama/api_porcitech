@@ -8,6 +8,7 @@
 #   porcitech_db_<UTC>.dump.sha256
 #   porcitech_db_<UTC>.txt                       metadatos (versiones, conteos por tabla)
 #   porcitech_db_<UTC>.calibracion_camara.json   si existe en el contenedor de la API
+#                                                (CAMERA_CALIBRATION_PATH o weights/)
 #
 # El respaldo contiene hashes de contraseñas: se crea con permisos 600.
 # Contenedores: CONTENEDOR_BD (porcitech-db) y CONTENEDOR_API (porcitech-api).
@@ -82,12 +83,26 @@ CONTEO_SQL="SELECT table_name || '=' || (xpath('/row/c/text()', query_to_xml(
     sql "$CONTEO_SQL" | sed 's/^/conteo./'
 } > "$BASE.txt"
 
-if corriendo "$CONTENEDOR_API" \
-    && docker exec "$CONTENEDOR_API" test -f /app/weights/calibracion_camara.json 2>/dev/null; then
-    docker cp "$CONTENEDOR_API:/app/weights/calibracion_camara.json" "$BASE.calibracion_camara.json" >/dev/null
-    chmod 600 "$BASE.calibracion_camara.json"
-    echo "[*] Copiada la calibración de la cámara"
-else
+# Calibración de la cámara (O2): primero la ruta configurada en el contenedor
+# (CAMERA_CALIBRATION_PATH, volumen porcitech_calibracion) y, si no existe, la copia de
+# weights/ (despliegues anteriores a O2 o volumen aún vacío).
+CALIBRACION_COPIADA=""
+if corriendo "$CONTENEDOR_API"; then
+    RUTA_CONFIGURADA="$(docker exec "$CONTENEDOR_API" sh -c \
+        'p="${CAMERA_CALIBRATION_PATH:-weights/calibracion_camara.json}"; case "$p" in /*) echo "$p";; *) echo "/app/$p";; esac' \
+        2>/dev/null || true)"
+    for RUTA_CALIBRACION in "$RUTA_CONFIGURADA" /app/weights/calibracion_camara.json; do
+        [ -n "$RUTA_CALIBRACION" ] || continue
+        if docker exec "$CONTENEDOR_API" test -f "$RUTA_CALIBRACION" 2>/dev/null; then
+            docker cp "$CONTENEDOR_API:$RUTA_CALIBRACION" "$BASE.calibracion_camara.json" >/dev/null
+            chmod 600 "$BASE.calibracion_camara.json"
+            echo "[*] Copiada la calibración de la cámara ($RUTA_CALIBRACION)"
+            CALIBRACION_COPIADA=1
+            break
+        fi
+    done
+fi
+if [ -z "$CALIBRACION_COPIADA" ]; then
     echo "[!] Sin calibracion_camara.json en '$CONTENEDOR_API' (contenedor detenido o sin calibrar)"
 fi
 

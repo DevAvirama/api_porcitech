@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     CORS_ORIGIN_REGEX: str = ""
     YOLO_WEIGHTS_PATH: str = "weights/best.pt"
     XGBOOST_WEIGHTS_PATH: str = "weights/modelo_peso_xgboost.json"
+    # O2: en Docker apunta al volumen `porcitech_calibracion` (/app/calibracion/...); si ese
+    # archivo aún no existe se lee weights/calibracion_camara.json de la imagen.
     CAMERA_CALIBRATION_PATH: str = "weights/calibracion_camara.json"
     ARUCO_MARKER_SIZE_CM: float = 10.0
 

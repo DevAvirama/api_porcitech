@@ -6,6 +6,9 @@ networks:
 volumes:
   porcitech_pgdata:
     name: porcitech_pgdata
+  # O2: calibración ArUco fuera de la imagen (sobrevive a recrear porcitech-api).
+  porcitech_calibracion:
+    name: porcitech_calibracion
 
 services:
   # =============================================================
@@ -89,6 +92,10 @@ services:
       - DAHUA_CAMERA_USER=${DAHUA_CAMERA_USER:-}
       - DAHUA_CAMERA_PASSWORD=${DAHUA_CAMERA_PASSWORD:-}
       - DAHUA_RTSP_URL=${DAHUA_RTSP_URL:-}
+      # O2: volumen propio, no sobre /app/weights (ocultaría best.pt y el modelo XGBoost).
+      - CAMERA_CALIBRATION_PATH=/app/calibracion/calibracion_camara.json
+    volumes:
+      - porcitech_calibracion:/app/calibracion
     depends_on:
       db:
         condition: service_healthy
