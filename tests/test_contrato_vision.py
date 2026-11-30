@@ -149,7 +149,9 @@ def test_reintento_devuelve_los_campos_nuevos_guardados(client, db, escenario, i
     r1 = _enviar(client, escenario, id_local=id_local, modo_movil="true")
     assert r1.status_code == 200, r1.text
     monkeypatch.setattr(pesajes.settings, "MOVIL_PESAJE_IA_PERSISTIR", False)
-    r2 = _enviar(client, escenario, id_local=id_local, modo_movil="true")
+    r2 = _enviar(
+        client, escenario, id_local=id_local, modo_movil="true", tiempo_captura="2026-10-01T20:00:00"
+    )
     assert r2.status_code == 200, r2.text
     c1, c2 = r1.json(), r2.json()
     assert c2["reintento"] is True and inferencia["llamadas"] == 1

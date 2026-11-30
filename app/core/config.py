@@ -90,8 +90,7 @@ class Settings(BaseSettings):
     MOVIL_PESAJE_IA_PERSISTIR: bool = False
 
     # =========================================================================
-    # Zona horaria de la granja (Ola 2 · D5, decisión E): las fechas de pesaje sin
-    # zona se interpretan en esta zona (nombre IANA) en lugar de UTC.
+    # Zona IANA de la granja publicada en /pesajes/limites.
     # =========================================================================
     ZONA_HORARIA_GRANJA: str = "America/Bogota"
 

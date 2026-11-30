@@ -3,8 +3,6 @@ from typing import Optional, Dict, Any
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.core.fechas import FechaPesaje
-
 
 class BoundingBoxSchema(BaseModel):
     x_min: int = Field(..., description="Coordenada X mínima del recuadro")
@@ -200,10 +198,9 @@ class PesajeManualCreate(BaseModel):
         ..., gt=0, description="Peso en kg; el servidor admite PESO_MIN_KG–PESO_MAX_KG (GET /pesajes/limites)"
     )
     metodo: Optional[str] = Field("manual", description="Método utilizado ('manual', 'bascula_digital' o 'vision_ai')")
-    tiempo: Optional[FechaPesaje] = Field(
+    tiempo: Optional[datetime] = Field(
         None,
-        description="Marca de tiempo del pesaje en ISO 8601 con zona (por omisión, hora actual). "
-        "Sin zona se interpreta como hora local de la granja (ZONA_HORARIA_GRANJA).",
+        description="Marca de tiempo del pesaje en ISO 8601 con zona horaria obligatoria (por omisión, hora actual).",
     )
     observaciones: Optional[str] = Field(None, description="Observaciones adicionales")
     id_local: Optional[UUID] = Field(None, description="UUID v4 local para idempotencia offline")

@@ -8,14 +8,16 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
+from pydantic_core import PydanticCustomError
 from sqlalchemy import delete, desc, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.errores import ErrorConCodigo
-from app.core.fechas import MARGEN_FUTURO_CAPTURA, FechaCaptura
+from app.core.fechas import MARGEN_FUTURO_CAPTURA, exigir_zona_horaria, validar_no_futura
 from app.core.limites_pesaje import ESTADOS_ANIMAL_INACTIVOS, PESO_MAX_KG, PESO_MIN_KG, peso_en_rango
 from app.core.idempotency import lock_id_local
 from app.api.deps import (
@@ -751,9 +753,9 @@ async def estimar_peso_vision(
     ),
     persistir: bool = Form(True),
     id_local: Optional[uuid.UUID] = Form(None, description="UUID v4 del cliente para idempotencia (D1)"),
-    tiempo_captura: Optional[FechaCaptura] = Form(
+    tiempo_captura: Optional[datetime] = Form(
         None,
-        description="Hora de la captura en el dispositivo (ISO 8601 con zona; sin zona = hora de la granja). "
+        description="Hora de la captura en el dispositivo (ISO 8601 con zona horaria obligatoria). "
         "Más de 10 min en el futuro → 422 tiempo_captura_futuro.",
     ),
     fuente_captura: Optional[str] = Form(None, description="'web_upload' | 'movil_n1' (por omisión según modo_movil)"),
@@ -770,7 +772,21 @@ async def estimar_peso_vision(
         if reintento is not None:
             return reintento
 
-    _validar_sin_override_escala(await request.form())
+    formulario = await request.form()
+    if tiempo_captura is not None:
+        exigir_zona_horaria(tiempo_captura, "tiempo_captura")
+        try:
+            validar_no_futura(tiempo_captura, "tiempo_captura")
+        except PydanticCustomError as exc:
+            raise RequestValidationError([{
+                "type": exc.type,
+                "loc": ("body", "tiempo_captura"),
+                "msg": str(exc),
+                "input": formulario.get("tiempo_captura"),
+                "ctx": exc.context,
+            }]) from exc
+
+    _validar_sin_override_escala(formulario)
 
     try:
         normalizar_angulo_vista(angulo_vista)  # V6: rechazo inmediato, sin leer la imagen ni invocar YOLO
@@ -1140,6 +1156,9 @@ async def create_pesaje_manual(
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeResponse:
+
+    if pesaje_in.tiempo is not None:
+        exigir_zona_horaria(pesaje_in.tiempo, "tiempo")
 
     if pesaje_in.id_local:
         await lock_id_local(db, pesaje_in.id_local)
