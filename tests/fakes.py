@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 
 from sqlalchemy import inspect as sa_inspect
 
-from app.core.security import create_access_token, create_password_reset_token
+from app.core.security import create_password_reset_token, create_session_token
 from app.models.animal import Animal
 from app.models.corral import Corral
 from app.models.user import Usuario
@@ -181,16 +181,8 @@ def nuevo_animal(corral: Optional[Corral] = None) -> Animal:
 
 # -- tokens ----------------------------------------------------------------
 def token_acceso(usuario: Usuario) -> str:
-    """Mismo payload que emite `/auth/login`."""
-    return create_access_token(
-        data={
-            "sub": str(usuario.id),
-            "email": usuario.email,
-            "rol": usuario.rol,
-            "nombre": usuario.nombre,
-            "apellido": usuario.apellido,
-        }
-    )
+    """Mismo token que emite `/auth/login` (incluye `pwd_fp`)."""
+    return create_session_token(usuario)
 
 
 def token_reset(usuario: Usuario) -> str:

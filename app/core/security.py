@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import hmac
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 import jwt
@@ -83,16 +84,18 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
     return payload
 
 
-def create_stream_ticket(user_id: str) -> str:
+def create_stream_ticket(user_id: str, password_hash: str) -> str:
     """
     Emite un ticket de un solo propósito (`typ=stream_ticket`, 60 s) para que el <img> del
     MJPEG, que no puede enviar cabeceras, abra `/pesajes/stream/live?ticket=...`.
     `decode_access_token` lo rechaza, así que no sirve en ningún otro endpoint.
+    Lleva `pwd_fp` como la sesión: un cambio de contraseña también lo invalida.
     """
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
         "typ": TYP_STREAM_TICKET,
+        "pwd_fp": compute_password_fingerprint(password_hash),
         "iat": now,
         "exp": now + timedelta(seconds=STREAM_TICKET_TTL_SECONDS),
     }
@@ -108,8 +111,35 @@ def decode_stream_ticket(token: str) -> Optional[Dict[str, Any]]:
 
 
 def compute_password_fingerprint(password_hash: str) -> str:
-    """Genera una huella corta del hash actual para invalidar tokens de recuperación tras su primer uso."""
+    """
+    Huella corta del hash de contraseña actual (`pwd_fp`). Va en la sesión, el ticket de
+    stream y el token de recuperación: al cambiar la contraseña cambia el hash y todos
+    dejan de valer (revocación sin columna nueva en BD, S8/M-21). No revela el hash: es
+    un SHA-256 truncado de un hash bcrypt con sal.
+    """
     return hashlib.sha256((password_hash or "").encode("utf-8")).hexdigest()[:16]
+
+
+def create_session_token(usuario: Any) -> str:
+    """Token de sesión de `/auth/login`: identidad por `sub` (UUID) y `pwd_fp` del hash actual."""
+    return create_access_token(
+        data={
+            "sub": str(usuario.id),
+            "email": usuario.email,
+            "rol": usuario.rol,
+            "nombre": usuario.nombre,
+            "apellido": usuario.apellido,
+            "pwd_fp": compute_password_fingerprint(usuario.password_hash),
+        }
+    )
+
+
+def password_fingerprint_matches(payload: Dict[str, Any], password_hash: str) -> bool:
+    """True si el `pwd_fp` del token corresponde al hash vigente (comparación en tiempo constante)."""
+    huella = payload.get("pwd_fp")
+    if not isinstance(huella, str) or not huella:
+        return False
+    return hmac.compare_digest(huella, compute_password_fingerprint(password_hash))
 
 
 def create_password_reset_token(

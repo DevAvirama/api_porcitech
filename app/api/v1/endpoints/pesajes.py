@@ -385,7 +385,7 @@ async def estimar_peso_vision(
 )
 async def emitir_stream_ticket(current_user: Usuario = Depends(get_current_user)) -> Dict[str, Any]:
     return {
-        "ticket": create_stream_ticket(str(current_user.id)),
+        "ticket": create_stream_ticket(str(current_user.id), current_user.password_hash),
         "expira_en_s": STREAM_TICKET_TTL_SECONDS,
     }
 

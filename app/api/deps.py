@@ -1,17 +1,42 @@
 import uuid
-from typing import AsyncGenerator, Callable, List, Optional
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 from fastapi import Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import decode_access_token, decode_stream_ticket
+from app.core.security import (
+    decode_access_token,
+    decode_stream_ticket,
+    password_fingerprint_matches,
+)
 from app.db.session import get_db
 from app.models.user import Usuario
 
 
 # Esquema de autenticación Bearer para tokens JWT en cabeceras HTTP
 security_scheme = HTTPBearer(auto_error=True)
+
+
+async def _usuario_del_token(payload: Dict[str, Any], db: AsyncSession) -> Optional[Usuario]:
+    """
+    Resuelve el usuario de un token ya decodificado (S8/M-21):
+    - identidad solo por `sub` (UUID); el `email` del token se ignora (puede haber cambiado);
+    - `pwd_fp` debe coincidir con el hash vigente: cambiar o restablecer la contraseña
+      revoca todas las sesiones y tickets emitidos antes.
+    Devuelve None si el token no identifica a un usuario vigente (no comprueba `activo`).
+    """
+    try:
+        user_uuid = uuid.UUID(str(payload.get("sub")))
+    except (ValueError, TypeError):
+        return None
+    result = await db.execute(
+        select(Usuario).where(Usuario.id == user_uuid, Usuario.deleted_at.is_(None))
+    )
+    user = result.scalar_one_or_none()
+    if user is None or not password_fingerprint_matches(payload, user.password_hash):
+        return None
+    return user
 
 
 async def get_current_user(
@@ -22,8 +47,7 @@ async def get_current_user(
     Dependencia que extrae y valida el token Bearer JWT, obteniendo la instancia del
     usuario activo directamente desde PostgreSQL.
     """
-    token = credentials.credentials
-    payload = decode_access_token(token)
+    payload = decode_access_token(credentials.credentials)
     if not payload:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -31,33 +55,11 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    user_id_str = payload.get("sub")
-    email = payload.get("email")
-
-    if not user_id_str and not email:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token no contiene identidad de usuario válida",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    query = select(Usuario).where(Usuario.deleted_at.is_(None))
-    if email:
-        query = query.where(Usuario.email == email)
-    else:
-        try:
-            user_uuid = uuid.UUID(user_id_str)
-            query = query.where(Usuario.id == user_uuid)
-        except ValueError:
-            query = query.where(Usuario.email == user_id_str)
-
-    result = await db.execute(query)
-    user = result.scalar_one_or_none()
-
+    user = await _usuario_del_token(payload, db)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Usuario no encontrado en el sistema",
+            detail="Sesión no válida. Inicie sesión de nuevo.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -102,30 +104,11 @@ async def get_current_user_optional(
     if not credentials or not credentials.credentials:
         return None
 
-    token = credentials.credentials
-    payload = decode_access_token(token)
+    payload = decode_access_token(credentials.credentials)
     if not payload:
         return None
 
-    user_id_str = payload.get("sub")
-    email = payload.get("email")
-
-    if not user_id_str and not email:
-        return None
-
-    query = select(Usuario).where(Usuario.deleted_at.is_(None))
-    if email:
-        query = query.where(Usuario.email == email)
-    else:
-        try:
-            user_uuid = uuid.UUID(user_id_str)
-            query = query.where(Usuario.id == user_uuid)
-        except ValueError:
-            query = query.where(Usuario.email == user_id_str)
-
-    result = await db.execute(query)
-    user = result.scalar_one_or_none()
-
+    user = await _usuario_del_token(payload, db)
     if user and user.activo:
         return user
     return None
@@ -155,15 +138,7 @@ async def get_usuario_stream(
     if not payload:
         raise no_autorizado
 
-    try:
-        user_uuid = uuid.UUID(str(payload.get("sub")))
-    except ValueError:
-        raise no_autorizado
-
-    result = await db.execute(
-        select(Usuario).where(Usuario.id == user_uuid, Usuario.deleted_at.is_(None))
-    )
-    user = result.scalar_one_or_none()
+    user = await _usuario_del_token(payload, db)
     if not user or not user.activo:
         raise no_autorizado
     return user

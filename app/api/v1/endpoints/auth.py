@@ -1,6 +1,4 @@
-import re
 import uuid
-from urllib.parse import urlparse
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,10 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user, get_db
 from app.core.config import settings
 from app.core.email import send_password_reset_email
+from app.core.rate_limit import limiter
 from app.core.security import (
     compute_password_fingerprint,
-    create_access_token,
     create_password_reset_token,
+    create_session_token,
     decode_password_reset_token,
     get_password_hash_async,
     verify_password_async,
@@ -34,9 +33,14 @@ router = APIRouter()
     "/login",
     response_model=TokenResponse,
     summary="Iniciar sesión y obtener token JWT",
-    description="Valida credenciales contra PostgreSQL y retorna token Bearer JWT con los datos del usuario.",
+    description=(
+        "Valida credenciales contra PostgreSQL y retorna token Bearer JWT con los datos del usuario. "
+        "Limitado por IP (429 + Retry-After al superar RATE_LIMIT_LOGIN)."
+    ),
 )
+@limiter.limit(settings.RATE_LIMIT_LOGIN)
 async def login(
+    request: Request,
     login_data: LoginRequest,
     db: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
@@ -63,15 +67,7 @@ async def login(
             detail="Usuario inactivo en el sistema",
         )
 
-    access_token = create_access_token(
-        data={
-            "sub": str(user.id),
-            "email": user.email,
-            "rol": user.rol,
-            "nombre": user.nombre,
-            "apellido": user.apellido,
-        }
-    )
+    access_token = create_session_token(user)
 
     return TokenResponse(
         access_token=access_token,
@@ -103,23 +99,6 @@ async def logout(
     return {"message": f"Sesión de {current_user.email} finalizada exitosamente"}
 
 
-def _resolve_safe_frontend_base_url(request: Request) -> str:
-    """Valida la cabecera Origin contra orígenes confiables para evitar Header Poisoning."""
-    fallback = settings.FRONTEND_BASE_URL.rstrip("/")
-    raw_origin = (request.headers.get("origin") or "").strip().rstrip("/")
-    if not raw_origin:
-        return fallback
-    parsed = urlparse(raw_origin)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.path or parsed.query:
-        return fallback
-    normalized = f"{parsed.scheme}://{parsed.netloc}"
-    if normalized in [o.rstrip("/") for o in settings.CORS_ORIGINS]:
-        return normalized
-    if settings.CORS_ORIGIN_REGEX and re.fullmatch(settings.CORS_ORIGIN_REGEX, normalized):
-        return normalized
-    return fallback
-
-
 @router.post(
     "/forgot-password",
     response_model=ForgotPasswordResponse,
@@ -129,9 +108,10 @@ def _resolve_safe_frontend_base_url(request: Request) -> str:
         "y envía el enlace de restablecimiento al correo registrado mediante SMTP."
     ),
 )
+@limiter.limit(settings.RATE_LIMIT_RECUPERACION)
 async def forgot_password(
-    payload: ForgotPasswordRequest,
     request: Request,
+    payload: ForgotPasswordRequest,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ) -> ForgotPasswordResponse:
@@ -163,7 +143,8 @@ async def forgot_password(
         expires_minutes=expires_min,
     )
 
-    base_url = _resolve_safe_frontend_base_url(request)
+    # S8/M-14: el enlace siempre apunta a FRONTEND_BASE_URL (nunca a la cabecera Origin).
+    base_url = settings.FRONTEND_BASE_URL.rstrip("/")
     reset_url = f"{base_url}/reset-password?token={reset_token}"
 
     user_name = f"{user.nombre} {user.apellido}".strip() or user.email
@@ -191,7 +172,9 @@ async def forgot_password(
     summary="Confirmar restablecimiento de contraseña (HU02)",
     description="Valida el token temporal de recuperación y actualiza la contraseña cifrada con Bcrypt.",
 )
+@limiter.limit(settings.RATE_LIMIT_RECUPERACION)
 async def reset_password(
+    request: Request,
     payload: ResetPasswordRequest,
     db: AsyncSession = Depends(get_db),
 ) -> ResetPasswordResponse:

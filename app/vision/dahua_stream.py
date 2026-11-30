@@ -5,6 +5,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Dict, Iterator, Optional, Tuple
+from urllib.parse import quote
 
 import cv2
 import numpy as np
@@ -40,10 +41,11 @@ class DahuaStreamManager:
     """
 
     def __init__(self):
-        self.camera_ip: str = getattr(settings, "DAHUA_CAMERA_IP", "192.168.1.108")
-        self.camera_port: int = getattr(settings, "DAHUA_CAMERA_PORT", 554)
-        self.camera_user: str = getattr(settings, "DAHUA_CAMERA_USER", "admin")
-        self.camera_password: str = getattr(settings, "DAHUA_CAMERA_PASSWORD", "admin123")
+        # Sin credenciales por defecto (S8/M-12): vienen solo del .env del servidor.
+        self.camera_ip: str = settings.DAHUA_CAMERA_IP
+        self.camera_port: int = settings.DAHUA_CAMERA_PORT
+        self.camera_user: str = settings.DAHUA_CAMERA_USER or ""
+        self.camera_password: str = settings.DAHUA_CAMERA_PASSWORD or ""
         self.channel: int = 1
         self.subtype: int = 0
         self.pixels_per_cm: Optional[float] = None
@@ -174,7 +176,7 @@ class DahuaStreamManager:
             sub = subtype if subtype is not None else self.subtype
             creds = ""
             if self.camera_user or self.camera_password:
-                creds = f"{self.camera_user}:{self.camera_password}@"
+                creds = f"{quote(self.camera_user, safe='')}:{quote(self.camera_password, safe='')}@"
             return f"rtsp://{creds}{self.camera_ip}:{self.camera_port}/cam/realmonitor?channel={ch}&subtype={sub}"
 
     def start(self):
