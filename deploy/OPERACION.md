@@ -1,4 +1,4 @@
-# Operación: respaldos, calibración de la cámara, migraciones e inventario de tokens
+# Operación: respaldos, calibración de la cámara, migraciones, visión e inventario de tokens
 
 Scripts para la VM de producción (Linux, `docker compose -f docker-compose.prod.yml`).
 Trabajan sobre los contenedores por nombre, igual en `docker-compose.prod.yml` y en
@@ -276,6 +276,119 @@ cuenta mientras corra la versión anterior:
 
 Restaurar el respaldo solo si se perdieron datos, siguiendo "Reemplazar producción por una base
 restaurada".
+
+## Despliegue de la Ola 3 (visión: escala, escena y cámara fija)
+
+La Ola 3 no migra la base: cambia cómo se estima el peso por visión. Los pesajes `ia_vision`
+anteriores al despliegue **no son comparables** con los nuevos (ver "Historial" más abajo).
+
+### Qué verán los usuarios
+
+Las fotos o capturas que antes daban un peso dudoso ahora reciben un `422` con
+`{"detail", "codigo", "motivo_rechazo"}`. `detail` es el mensaje para el operario; web y móvil
+ya lo muestran.
+
+| `motivo_rechazo` | Cuándo | Qué hacer |
+|---|---|---|
+| `vista_no_cenital` | El cliente envía `angulo_vista=lateral`/`oblicuo` (selector del móvil). `auto`, `superior` o sin valor se toman como cenital. | Fotografiar desde arriba y elegir "Cenital"/"Auto". |
+| `sin_deteccion` | YOLO no ve ningún cerdo (`conf` 0,45, sin reintento a 0,22). | Encuadrar el cerdo completo, con luz. |
+| `area_insuficiente` | La silueta detectada es demasiado pequeña. | Acercar la cámara. |
+| `cerdo_en_borde` | El cerdo central queda a ≤ 6 px del borde. Se valida siempre: `validar_bordes` se ignora. | Encuadrarlo completo. |
+| `multiples_cerdos` | Otro cerdo ocupa > 30 % del área del cerdo central. | Dejar un solo cerdo en la zona de pesaje. |
+| `cerdos_en_contacto` | Otro animal está a ≤ 3 px del cerdo central (se tocan). | Separarlos. |
+| `canal_termico` | Captura en el canal 2 de la Dahua (térmico), o `DAHUA_RTSP_URL` con `channel=2`. | Capturar con el canal 1 (óptico). |
+| `marcador_no_detectado` | El cliente pidió `marcador_requerido=true` y no se vio el ArUco. | Marcador completo, plano, enfocado. |
+| `escala_no_determinable` | Solo con `VISION_REQUIERE_ESCALA_MEDIDA=true`: no hay ArUco ni calibración aplicable. | Ver la flag. |
+
+Otros cambios visibles:
+
+- El HUD en vivo usa la misma función que la captura: el peso que muestra es el que se guarda,
+  y si la captura se rechazaría, el HUD no muestra peso sino el motivo.
+- Capturar ya no reinicia el stream en vivo de los demás clientes. Si se pide otro
+  canal/subtipo, la API abre una conexión RTSP puntual.
+- XGBoost está apagado: todo peso sale de Huxley y la respuesta trae `advertencia`
+  ("no calibrada contra báscula").
+
+Hasta la Ola 4 (V4-WEB), la web envía siempre `pixels_per_cm`, así que sus capturas Dahua
+quedan como `manual_parametro`. En el móvil, el selector conserva las opciones "Lateral" y
+"3/4 Oblicuo" (V6-MOV), que ahora dan 422.
+
+### Flags (todas apagadas en todos los entornos)
+
+| Variable | Valor | Efecto |
+|---|---|---|
+| `VISION_REQUIERE_ESCALA_MEDIDA` | `false` | En `true`, sin ArUco en la escena ni calibración aplicable de la cámara fija no hay peso (`escala_no_determinable`). También rechaza el `pixels_per_cm` manual. Se enciende en la Ola 5, cuando web y móvil envíen el marcador. |
+| `VISION_XGBOOST_HABILITADO` | `false` | En `true`, carga `weights/modelo_peso_xgboost.json`. Ese modelo está entrenado con datos sintéticos de Huxley: no encender sin un modelo validado contra báscula. |
+| `CAMARA_FIJA_ID` | `dahua_principal` | Cámara dueña de la calibración guardada. Las fotos subidas a `/vision` nunca usan esa calibración. |
+
+### 1. Desplegar y verificar
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --build api
+docker exec porcitech-api curl -s http://127.0.0.1:8000/health
+# ... "xgboost_loaded": false, "xgboost_estado": "desactivado", "aruco_calibration_loaded": true
+```
+
+### 2. Regenerar la calibración desde la cámara (stream principal)
+
+La calibración solo se aplica a fotogramas con la misma relación de aspecto que el de
+calibración (±1 %). La calibración heredada (6.6 px/cm base 1280, 1280×720, sin `camara_id`)
+se asigna a la cámara fija y sigue aplicándose a 1920×1080 mientras no se regenere. Aun así,
+se midió con otra ruta y otra resolución, así que hay que repetirla:
+
+1. Colocar el marcador ArUco (`ARUCO_MARKER_SIZE_CM`, 10 cm por defecto) plano, completo y
+   sin reflejos, en el centro de la zona de pesaje y en el plano donde se para el cerdo.
+2. Con una sesión de administrador:
+
+   ```bash
+   curl -s -X POST -H "Authorization: Bearer <token-admin>" \
+     -F desde_camara=true -F tamano_marcador_cm=10 \
+     https://<dominio>/api/v1/pesajes/calibrar-aruco | head -c 600
+   ```
+
+   Con `desde_camara=true` la API toma el fotograma del **stream principal óptico**
+   (canal 1, `subtype=0`), aunque el visor en vivo esté en el substream o en el térmico, y no
+   reinicia el stream.
+3. Comprobar en la respuesta (y después en `GET /api/v1/pesajes/calibracion`):
+   - `resolucion_captura`: `1920x1080`, o la del stream principal;
+   - `origen`: `camara`;
+   - `camara_id`: `dahua_principal`.
+
+**No calibrar desde el substream** (`subtype=1`, 704×576, relación 1,22) ni con una foto del
+móvil:
+
+- Las capturas salen del stream principal (16:9, relación 1,78). Una calibración del substream
+  no tendría su aspecto y la API la descartaría, cayendo a `fabrica_cenital`.
+- Además, el substream escala el sensor 16:9 a 4:3 con píxeles no cuadrados: la escala
+  horizontal y la vertical difieren, y el área en cm² saldría mal aunque el aspecto coincidiera.
+- Una foto subida con otro aspecto se rechaza con `calibracion_aspecto_incompatible`.
+
+Recalibrar cada vez que se mueva la cámara, cambie el zoom o cambie la resolución del stream
+principal.
+
+### Historial
+
+Los pesajes `ia_vision` anteriores al despliegue no son comparables con los nuevos:
+
+- usaban los factores de vista 0,84/0,72 y la autoclasificación lateral/oblicua;
+- XGBoost sintético;
+- otra conversión de escala para fotos que no eran de 1280 px de ancho;
+- otro cerdo cuando había varios.
+
+Anotar la fecha y hora del despliegue y avisar a los usuarios. Para separar los dos periodos:
+
+- columna `tiempo`;
+- `version_modelo`: `yolo-…+huxley` frente a `yolo-…+xgb-…` (la XGBoost ya no aparece);
+- `angulo_vista`: desde la Ola 3, siempre `cenital`.
+
+No mezclarlos en curvas de crecimiento ni en promedios.
+
+### 3. Volver atrás
+
+Desplegar la imagen o el commit anterior de `porcitech-api`. No hay cambios en la base. El
+JSON de calibración nuevo conserva los campos de antes (`pixels_per_cm_base1280`,
+`resolucion_calibracion`, …) y añade `camara_id`, `operador` y `origen`. La versión anterior
+vuelve a aplicar la calibración a todas las fuentes y a usar XGBoost si encuentra el archivo.
 
 ## Inventario de tokens y credenciales
 
