@@ -128,6 +128,13 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
 
+    try:
+        from app.core.ia_executor import ejecutor_captura, ejecutor_ia
+        ejecutor_ia.cerrar()
+        ejecutor_captura.cerrar()
+    except Exception:
+        pass
+
     if hasattr(app.state, "yolo_model"):
         app.state.yolo_model = None
     app.state.model = None

@@ -46,6 +46,16 @@ class Settings(BaseSettings):
     # DAHUA_CAMERA_IP y los hosts de DAHUA_*_RTSP_URL siempre están permitidos.
     CAMARAS_PERMITIDAS: str = ""
 
+    # =========================================================================
+    # Límites de la inferencia de IA y de la captura RTSP (S7/A-09)
+    # =========================================================================
+    IA_TIMEOUT_SECONDS: float = 30.0  # tope por petición → 503 + Retry-After
+    IA_MAX_WORKERS: int = 1  # hilos del executor dedicado (YOLO se serializa igualmente)
+    IA_MAX_COLA: int = 4  # trabajos en espera; el siguiente recibe 503 al instante
+    RTSP_OPEN_TIMEOUT_MS: int = 5000  # CAP_PROP_OPEN_TIMEOUT_MSEC y `timeout` de FFmpeg
+    RTSP_READ_TIMEOUT_MS: int = 5000  # CAP_PROP_READ_TIMEOUT_MSEC
+    RTSP_CAPTURA_TIMEOUT_SECONDS: float = 15.0  # tope total de una captura RTSP puntual
+
     # Parámetros de Calibración Geométrica y Alométrica
     DEFAULT_REF_WIDTH: int = 1280
     DEFAULT_PIXELS_PER_CM_AT_1280: float = 15.2

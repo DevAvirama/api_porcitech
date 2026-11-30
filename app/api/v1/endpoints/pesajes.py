@@ -22,6 +22,7 @@ from app.api.deps import (
 )
 from app.core.camaras import CamaraNoPermitida, validar_host_camara, validar_url_rtsp
 from app.core.config import settings
+from app.core.ia_executor import IANoDisponible, ejecutor_captura, ejecutor_ia
 from app.core.security import STREAM_TICKET_TTL_SECONDS, create_stream_ticket
 from app.models.animal import Animal
 from app.models.corral import Corral
@@ -200,6 +201,31 @@ async def _validar_camara(valor: str, *, es_url: bool = False) -> str:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
 
+def _con_pausa_en_vivo(func: Any, *args: Any) -> Any:
+    """Corre en el hilo de IA con la inferencia del MJPEG en pausa (S7/A-09)."""
+    with dahua_stream_manager.pausa_inferencia_en_vivo():
+        return func(*args)
+
+
+async def _inferir(func: Any, *args: Any) -> Dict[str, Any]:
+    """Inferencia en el executor dedicado con tope de 30 s: 503 + Retry-After si no hay hueco
+    o no termina; 422 si la imagen no permite estimar el peso."""
+    try:
+        return await ejecutor_ia.ejecutar(_con_pausa_en_vivo, func, *args)
+    except IANoDisponible as exc:
+        raise _http_503(exc)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+
+def _http_503(exc: IANoDisponible) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=str(exc),
+        headers={"Retry-After": str(exc.retry_after)},
+    )
+
+
 def _encode_jpeg_b64(frame: Any, quality: int = 88) -> str:
     _, buffer_jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     return f"data:image/jpeg;base64,{base64.b64encode(buffer_jpg).decode('utf-8')}"
@@ -329,38 +355,18 @@ async def estimar_peso_vision(
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
     img_bgr = await _leer_y_decodificar_imagen(file)
-
-    yolo_lock: Optional[asyncio.Lock] = getattr(request.app.state, "yolo_lock", None)
-    try:
-        if yolo_lock is not None:
-            async with yolo_lock:
-                resultado = await asyncio.to_thread(
-                    ejecutar_inferencia_morfometrica_sync,
-                    model,
-                    img_bgr,
-                    pixels_per_cm,
-                    0.45,
-                    False,
-                    xgb_model,
-                    tamano_marcador_cm,
-                    angulo_vista,
-                    modo_movil,
-                )
-        else:
-            resultado = await asyncio.to_thread(
-                ejecutar_inferencia_morfometrica_sync,
-                model,
-                img_bgr,
-                pixels_per_cm,
-                0.45,
-                False,
-                xgb_model,
-                tamano_marcador_cm,
-                angulo_vista,
-                modo_movil,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    resultado = await _inferir(
+        ejecutar_inferencia_morfometrica_sync,
+        model,
+        img_bgr,
+        pixels_per_cm,
+        0.45,
+        False,
+        xgb_model,
+        tamano_marcador_cm,
+        angulo_vista,
+        modo_movil,
+    )
 
     persistencia = None
     if persistir and id_cerdo:
@@ -491,13 +497,16 @@ async def capturar_peso_en_vivo(
             subtype=payload.subtype,
         )
 
+    # capture_snapshot ya pausa la inferencia en vivo; los timeouts de FFmpeg acotan la captura.
     try:
-        resultado = await asyncio.to_thread(
+        resultado = await ejecutor_ia.ejecutar(
             dahua_stream_manager.capture_snapshot,
             model,
             payload.pixels_per_cm,
             payload.validar_bordes,
         )
+    except IANoDisponible as exc:
+        raise _http_503(exc)
     except (ConnectionError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
@@ -533,37 +542,26 @@ async def estimar_peso_camara_rtsp(
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
     try:
-        frame_bgr = await asyncio.to_thread(capturar_fotograma_v380_sync, rtsp_url)
+        frame_bgr = await ejecutor_captura.ejecutar(
+            capturar_fotograma_v380_sync,
+            rtsp_url,
+            timeout=settings.RTSP_CAPTURA_TIMEOUT_SECONDS,
+        )
+    except IANoDisponible as exc:
+        raise _http_503(exc)
     except (ConnectionError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
 
-    yolo_lock: Optional[asyncio.Lock] = getattr(request.app.state, "yolo_lock", None)
-    try:
-        if yolo_lock is not None:
-            async with yolo_lock:
-                resultado = await asyncio.to_thread(
-                    ejecutar_inferencia_morfometrica_sync,
-                    model,
-                    frame_bgr,
-                    payload.pixels_per_cm,
-                    0.45,
-                    payload.validar_bordes,
-                    xgb_model,
-                    payload.tamano_marcador_cm,
-                )
-        else:
-            resultado = await asyncio.to_thread(
-                ejecutar_inferencia_morfometrica_sync,
-                model,
-                frame_bgr,
-                payload.pixels_per_cm,
-                0.45,
-                payload.validar_bordes,
-                xgb_model,
-                payload.tamano_marcador_cm,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    resultado = await _inferir(
+        ejecutar_inferencia_morfometrica_sync,
+        model,
+        frame_bgr,
+        payload.pixels_per_cm,
+        0.45,
+        payload.validar_bordes,
+        xgb_model,
+        payload.tamano_marcador_cm,
+    )
 
     persistencia = None
     if payload.persistir:

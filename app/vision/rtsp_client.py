@@ -6,10 +6,25 @@ from urllib.parse import urlparse, urlunparse
 import cv2
 import numpy as np
 
+from app.core.config import settings
+
 logger = logging.getLogger(__name__)
 
-# Configuración obligatoria para streaming RTSP de Dahua sobre TCP
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
+# RTSP de Dahua sobre TCP con timeout de socket (S7/A-09). FFmpeg >= 5 eliminó
+# `stimeout`: la opción vigente del demuxer RTSP es `timeout` (microsegundos).
+OPCIONES_FFMPEG_RTSP = f"rtsp_transport;tcp|timeout;{int(settings.RTSP_OPEN_TIMEOUT_MS) * 1000}"
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = OPCIONES_FFMPEG_RTSP
+
+
+def abrir_captura_rtsp(rtsp_url: str) -> cv2.VideoCapture:
+    """Abre la captura FFmpeg con timeouts de apertura y lectura (no se cuelga si la cámara calla)."""
+    parametros = [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, int(settings.RTSP_OPEN_TIMEOUT_MS),
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC, int(settings.RTSP_READ_TIMEOUT_MS),
+    ]
+    cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG, parametros)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
 
 
 def mask_rtsp_url(rtsp_url: str) -> str:
@@ -37,10 +52,8 @@ def capturar_fotograma_dahua_sync(
     """
     inicio = time.monotonic()
     safe_url = mask_rtsp_url(rtsp_url)
-    cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+    cap = abrir_captura_rtsp(rtsp_url)
     try:
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
         if not cap.isOpened():
             raise ConnectionError(
                 f"No se pudo conectar a la cámara RTSP ({safe_url}). "

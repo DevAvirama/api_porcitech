@@ -7,6 +7,7 @@ parámetros ligados (str/UUID) contra las columnas de cada objeto. No interpreta
 SQL: basta para identidad (email, id_local, código QR) y devuelve vacío en el
 resto, lo que permite medir si un endpoint llega a tocar la BD.
 """
+import contextlib
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -222,9 +223,15 @@ class FakeDahuaManager:
     def __init__(self):
         self.yolo_model = object()
         self.llamadas_update_config: List[Dict[str, Any]] = []
+        self.pausas = 0
 
     def set_model(self, *args: Any, **kwargs: Any) -> None:
         pass
+
+    @contextlib.contextmanager
+    def pausa_inferencia_en_vivo(self):
+        self.pausas += 1
+        yield
 
     def update_config(self, **kwargs: Any) -> None:
         self.llamadas_update_config.append(kwargs)
