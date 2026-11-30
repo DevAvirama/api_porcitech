@@ -3,8 +3,8 @@ T3 / M-20 — Imágenes doradas del pipeline de visión.
 
 Fija la salida numérica ACTUAL de `ejecutar_inferencia_morfometrica_sync` sobre
 escenas sintéticas congeladas (`tests/golden/escenas/*.png`). Es una prueba de
-regresión, no de exactitud: E04 y E05 registran a propósito la distorsión V-01
-que T1 marca como xfail. Cualquier cambio que mueva un peso o una medida dorada
+regresión, no de exactitud. Desde V1 (Ola 3) E04 y E05 ya no tienen la distorsión
+V-01: E04 coincide con E01 y E05 mide el mismo cerdo de engorde. Cualquier cambio que mueva un peso o una medida dorada
 más de un 1 % (o cambie el algoritmo, el método de calibración o el ángulo) falla.
 
 Si el cambio es intencional (Ola 3: V1, V5…; Prioridad 2: CV1…), regenere con

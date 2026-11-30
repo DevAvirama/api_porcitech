@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     # archivo aún no existe se lee weights/calibracion_camara.json de la imagen.
     CAMERA_CALIBRATION_PATH: str = "weights/calibracion_camara.json"
     ARUCO_MARKER_SIZE_CM: float = 10.0
+    # V3: identificador de la cámara fija (Dahua) dueña de la calibración guardada. La
+    # calibración solo se aplica a fotogramas de esa cámara; un JSON heredado sin
+    # `camara_id` se asigna a ella.
+    CAMARA_FIJA_ID: str = "dahua_principal"
 
     # =========================================================================
     # Configuración de Cámara Dahua TPC-BF (Bi-spectrum Térmica y Óptica)
@@ -70,11 +74,20 @@ class Settings(BaseSettings):
 
     # =========================================================================
     # Feature flags de visión (PLAN_MEJORAS §3). Los valores por defecto
-    # preservan la conducta actual; todavía ningún código las consulta.
+    # preservan la conducta actual.
     # =========================================================================
-    # V2 / Ola 5: sin referencia medida (ArUco/tablero) responder 422
-    # `escala_no_determinable` en lugar de usar escala adaptativa o de fábrica.
+    # V2 / Ola 5: sin referencia medida (ArUco/tablero en la imagen, o calibración de la
+    # cámara fija) responder 422 `escala_no_determinable` en lugar de usar escala
+    # adaptativa, de fábrica o un pixels_per_cm manual. Se consulta en cada inferencia
+    # (pipeline.ejecutar_inferencia_morfometrica_sync). Encender solo en la Ola 5, cuando
+    # la web ya no envíe pixels_per_cm (V4) y el móvil maneje el 422 (V9-MOV).
     VISION_REQUIERE_ESCALA_MEDIDA: bool = False
+    # V7 / V-04, C-03: el XGBoost de weights/ se entrenó con datos sintéticos generados por
+    # la propia fórmula de Huxley (≈61 kg constantes por debajo de ~59 kg, satura en
+    # ≈183 kg). Apagado en todos los entornos: el peso sale de Huxley con la advertencia
+    # "no calibrado contra báscula". La función del pipeline sigue aceptando `xgb_model`
+    # para laboratorio y modo sombra. Volver a encender solo con un modelo validado (E4).
+    VISION_XGBOOST_HABILITADO: bool = False
     # V11: pestaña de pesaje por foto subida en la web. Pasa a false en V11 y
     # solo vuelve a true tras superar la puerta T2.
     WEB_PESAJE_FOTO_HABILITADO: bool = True

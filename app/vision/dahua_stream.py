@@ -12,22 +12,22 @@ import numpy as np
 
 from app.core.config import settings
 from app.vision.pipeline import (
-    DEFAULT_PIXELS_PER_CM_AT_1280,
-    DEFAULT_REF_WIDTH,
-    FACTOR_OCUPACION_DORSAL,
-    MIN_AREA_PIXELES,
-    _estimar_peso_hibrido,
-    calcular_ancho_toracico_px,
-    calcular_momentos_hu,
-    cargar_calibracion_persistente,
+    CONF_INFERENCIA,
+    RechazoVision,
+    analizar_fotograma,
     ejecutar_inferencia_morfometrica_sync,
-    predict_yolo_safe,
 )
 from app.vision.rtsp_client import abrir_captura_rtsp, mask_rtsp_url
 
 logger = logging.getLogger(__name__)
 
 MAX_STREAM_CLIENTS = 10
+
+# V10 / M-08: el canal 2 de la TPC-BF es térmico; su imagen no sirve para la morfometría.
+CANAL_TERMICO = 2
+MENSAJE_CANAL_TERMICO = (
+    "El canal 2 (térmico) no permite estimar el peso: capture con el canal 1 (óptico)."
+)
 
 
 class DahuaStreamManager:
@@ -48,7 +48,11 @@ class DahuaStreamManager:
         self.camera_password: str = settings.DAHUA_CAMERA_PASSWORD or ""
         self.channel: int = 1
         self.subtype: int = 0
+        # Override manual de escala fijado por un administrador en /stream/config. La
+        # calibración ArUco guardada NO se copia aquí (V3): se resuelve por fotograma.
         self.pixels_per_cm: Optional[float] = None
+        # Resolución (ancho, alto) del último fotograma leído; referencia de aspecto (V3).
+        self.ultima_resolucion: Optional[Tuple[int, int]] = None
 
         # Estados de control y sincronización
         self._lock = threading.Lock()
@@ -123,13 +127,16 @@ class DahuaStreamManager:
         with self._lock:
             return self._capturas_en_curso > 0
 
-    def _effective_base_ppc(self) -> float:
-        if self.pixels_per_cm and self.pixels_per_cm > 0:
-            return float(self.pixels_per_cm)
-        calib = cargar_calibracion_persistente()
-        if calib and calib.get("pixels_per_cm_base1280"):
-            return float(calib["pixels_per_cm_base1280"])
-        return float(DEFAULT_PIXELS_PER_CM_AT_1280)
+    def _override_escala(self) -> Optional[float]:
+        """Override manual de /stream/config (admin); None = la escala la resuelve el pipeline."""
+        with self._lock:
+            ppc = self.pixels_per_cm
+        return float(ppc) if ppc and ppc > 0 else None
+
+    def limpiar_override_escala(self) -> None:
+        """Tras una calibración ArUco nueva, la escala vuelve a salir del archivo (V3)."""
+        with self._lock:
+            self.pixels_per_cm = None
 
     def update_config(
         self,
@@ -287,6 +294,7 @@ class DahuaStreamManager:
 
                     with self._lock:
                         self.raw_frame = frame
+                        self.ultima_resolucion = (int(frame.shape[1]), int(frame.shape[0]))
                         self._frame_seq += 1
                         self.last_frame_time = time.time()
                         self.connected = True
@@ -347,147 +355,87 @@ class DahuaStreamManager:
             self._stop_event.wait(timeout=0.18)
 
     def _procesar_morfometria_en_vivo(self, frame: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
-        """
-        Ejecuta predicción YOLO thread-safe + XGBoost/Alometría en tiempo real y pinta HUD.
+        """HUD en vivo (V5): la MISMA función de análisis que la captura (`analizar_fotograma`):
+        ArUco, calibración de la cámara fija, vista cenital, reglas de escena de V8 y YOLO con
+        `conf` 0,45 e `imgsz` 640. Si el fotograma se rechazaría al capturar, el HUD no muestra
+        peso sino el motivo.
         """
         alto_orig, ancho_orig = frame.shape[:2]
-        factor_resolucion = ancho_orig / float(DEFAULT_REF_WIDTH)
-        pixels_per_cm_efectivo = self._effective_base_ppc() * factor_resolucion
-
-        resultados = predict_yolo_safe(self.yolo_model, frame, conf=0.35, imgsz=640)
-
         img_anotada = frame.copy()
         canal_nombre = "Canal 1 - Óptico RGB" if self.channel == 1 else "Canal 2 - Sensor Térmico"
         resolucion_str = f"{ancho_orig}x{alto_orig}"
+        es_termico = self.channel == CANAL_TERMICO
+        metricas: Dict[str, Any] = {
+            "detectado": False,
+            "peso_estimado_kg": None,
+            "confianza": None,
+            "area_cm2": None,
+            "largo_cm": None,
+            "ancho_cm": None,
+            "total_detectados": 0,
+            "metodo_calibracion": None,
+            "motivo_rechazo": None,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
 
-        if not resultados or len(resultados[0].boxes) == 0:
+        if es_termico:
+            # V10: sin inferencia sobre la imagen térmica (la captura la rechazaría igual).
             self._dibujar_hud_base(img_anotada, canal_nombre, resolucion_str, False)
-            return img_anotada, {
-                "detectado": False,
-                "peso_estimado_kg": None,
-                "confianza": None,
-                "area_cm2": None,
-                "largo_cm": None,
-                "ancho_cm": None,
-                "total_detectados": 0,
-                "mensaje": "Buscando silueta dorsal de porcino...",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
+            return img_anotada, {**metricas, "mensaje": MENSAJE_CANAL_TERMICO, "motivo_rechazo": "canal_termico"}
 
-        res = resultados[0]
-        boxes = res.boxes
-        tiene_mascaras = res.masks is not None and len(res.masks.xy) > 0
-
-        candidatos = []
-        for idx in range(len(boxes)):
-            conf = float(boxes.conf[idx].cpu().numpy())
-            x1, y1, x2, y2 = [float(v) for v in boxes.xyxy[idx].cpu().numpy()]
-
-            contorno_pts = None
-            if tiene_mascaras and idx < len(res.masks.xy) and len(res.masks.xy[idx]) >= 3:
-                contorno_pts = np.array(res.masks.xy[idx], dtype=np.int32)
-                area_px2 = float(cv2.contourArea(contorno_pts))
-                if area_px2 < MIN_AREA_PIXELES:
-                    continue
-                (_, _), (dim1_px, dim2_px), _ = cv2.minAreaRect(contorno_pts)
-                largo_px = float(max(dim1_px, dim2_px))
-                ancho_px = float(min(dim1_px, dim2_px))
-                ancho_torax_px = calcular_ancho_toracico_px(contorno_pts, largo_px, ancho_px)
-                momentos_hu = calcular_momentos_hu(contorno_pts)
-            else:
-                dx_px = max(x2 - x1, 1.0)
-                dy_px = max(y2 - y1, 1.0)
-                area_bbox = float(dx_px * dy_px)
-                if area_bbox < MIN_AREA_PIXELES:
-                    continue
-                largo_px = float(max(dx_px, dy_px))
-                ancho_px = float(min(dx_px, dy_px))
-                area_px2 = area_bbox * FACTOR_OCUPACION_DORSAL
-                ancho_torax_px = float(ancho_px * 0.92)
-                momentos_hu = [0.0] * 7
-
-            largo_cm = round(largo_px / pixels_per_cm_efectivo, 2)
-            ancho_cm = round(ancho_px / pixels_per_cm_efectivo, 2)
-            ancho_toracico_cm = round(ancho_torax_px / pixels_per_cm_efectivo, 2)
-            area_cm2 = round(area_px2 / (pixels_per_cm_efectivo ** 2), 2)
-            ratio_aspecto = round(largo_cm / max(ancho_cm, 0.01), 2)
-
-            vector_xgboost = [
-                area_cm2,
-                largo_cm,
-                ancho_cm,
-                ancho_toracico_cm,
-                ratio_aspecto,
-            ] + momentos_hu
-            est = _estimar_peso_hibrido(
-                self.xgb_model if contorno_pts is not None else None,
-                vector_xgboost,
-                area_cm2,
+        try:
+            analisis = analizar_fotograma(
+                self.yolo_model,
+                frame,
+                pixels_per_cm_override=self._override_escala(),
+                conf_threshold=CONF_INFERENCIA,
+                xgb_model=self.xgb_model,
+                angulo_vista="cenital",
+                modo_movil=False,
+                camara_id=settings.CAMARA_FIJA_ID,
+                img_anotada=img_anotada,
             )
-
-            candidatos.append({
-                "confianza": conf,
-                "peso_estimado_kg": est["peso_estimado_kg"],
-                "area_cm2": area_cm2,
-                "largo_cm": largo_cm,
-                "ancho_cm": ancho_cm,
-                "x1": int(x1), "y1": int(y1), "x2": int(x2), "y2": int(y2),
-                "contorno_pts": contorno_pts,
-            })
-
-        if not candidatos:
+        except RechazoVision as exc:
             self._dibujar_hud_base(img_anotada, canal_nombre, resolucion_str, False)
-            return img_anotada, {
-                "detectado": False,
-                "peso_estimado_kg": None,
-                "confianza": None,
-                "area_cm2": None,
-                "largo_cm": None,
-                "ancho_cm": None,
-                "total_detectados": 0,
-                "mensaje": "Silueta porcina por debajo de área mínima.",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
+            mensaje = "Buscando silueta dorsal de porcino..." if exc.codigo == "sin_deteccion" else str(exc)
+            return img_anotada, {**metricas, "mensaje": mensaje, "motivo_rechazo": exc.codigo}
 
-        candidatos.sort(key=lambda c: c["confianza"], reverse=True)
-        principal = candidatos[0]
+        resultado = analisis["resultado"]
+        principal = analisis["principal"]
+        color_bgr = (16, 185, 129)
+        for otra in analisis["otras"]:
+            x1, y1, x2, y2 = (int(otra[k]) for k in ("x1", "y1", "x2", "y2"))
+            cv2.rectangle(img_anotada, (x1, y1), (x2, y2), (148, 163, 184), 2)
 
-        for cand in candidatos:
-            color_bgr = (16, 185, 129)
-            if cand["contorno_pts"] is not None:
-                cv2.polylines(img_anotada, [cand["contorno_pts"]], isClosed=True, color=color_bgr, thickness=3)
-
-            cv2.rectangle(img_anotada, (cand["x1"], cand["y1"]), (cand["x2"], cand["y2"]), color_bgr, 3)
-
-            etiqueta = f"Porcino {cand['confianza']*100:.1f}% | {cand['peso_estimado_kg']} kg"
-            etiqueta_sub = f"Area: {cand['area_cm2']} cm2 | L:{cand['largo_cm']}cm A:{cand['ancho_cm']}cm"
-
-            y_base = max(cand["y1"] - 12, 45)
-            cv2.rectangle(img_anotada, (cand["x1"], y_base - 38), (cand["x1"] + 340, y_base + 6), (15, 23, 42), -1)
-            cv2.rectangle(img_anotada, (cand["x1"], y_base - 38), (cand["x1"] + 340, y_base + 6), color_bgr, 2)
-            cv2.putText(img_anotada, etiqueta, (cand["x1"] + 8, y_base - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
-            cv2.putText(img_anotada, etiqueta_sub, (cand["x1"] + 8, y_base - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (16, 185, 129), 1)
-
-        self._dibujar_hud_base(img_anotada, canal_nombre, resolucion_str, True, principal["peso_estimado_kg"])
+        x1, y1, x2, y2 = (int(principal[k]) for k in ("x1", "y1", "x2", "y2"))
+        if principal["contorno_pts"] is not None:
+            cv2.polylines(img_anotada, [principal["contorno_pts"]], isClosed=True, color=color_bgr, thickness=3)
+        cv2.rectangle(img_anotada, (x1, y1), (x2, y2), color_bgr, 3)
+        etiqueta = f"Porcino {principal['confianza']*100:.1f}% | {resultado['peso_estimado_kg']} kg"
+        etiqueta_sub = (
+            f"Area: {resultado['area_cm2']} cm2 | L:{resultado['largo_cm']}cm A:{resultado['ancho_cm']}cm"
+        )
+        y_base = max(y1 - 12, 45)
+        cv2.rectangle(img_anotada, (x1, y_base - 38), (x1 + 340, y_base + 6), (15, 23, 42), -1)
+        cv2.rectangle(img_anotada, (x1, y_base - 38), (x1 + 340, y_base + 6), color_bgr, 2)
+        cv2.putText(img_anotada, etiqueta, (x1 + 8, y_base - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+        cv2.putText(img_anotada, etiqueta_sub, (x1 + 8, y_base - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color_bgr, 1)
+        self._dibujar_hud_base(img_anotada, canal_nombre, resolucion_str, True, resultado["peso_estimado_kg"])
 
         return img_anotada, {
+            **metricas,
             "detectado": True,
-            "peso_estimado_kg": principal["peso_estimado_kg"],
-            "confianza": round(principal["confianza"], 4),
-            "area_cm2": principal["area_cm2"],
-            "largo_cm": principal["largo_cm"],
-            "ancho_cm": principal["ancho_cm"],
-            "bbox": {
-                "x1": principal["x1"],
-                "y1": principal["y1"],
-                "x2": principal["x2"],
-                "y2": principal["y2"],
-                "resolucion": resolucion_str,
-                "pixels_per_cm": round(pixels_per_cm_efectivo, 3),
-            },
-            "total_detectados": len(candidatos),
-            "mensaje": f"Ejemplar detectado: {principal['peso_estimado_kg']} kg ({principal['confianza']*100:.1f}%)",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "peso_estimado_kg": resultado["peso_estimado_kg"],
+            "confianza": round(resultado["confianza"], 4),
+            "area_cm2": resultado["area_cm2"],
+            "largo_cm": resultado["largo_cm"],
+            "ancho_cm": resultado["ancho_cm"],
+            "bbox": resultado["bbox"],
+            "total_detectados": 1 + len(analisis["otras"]),
+            "metodo_calibracion": resultado["metodo_calibracion"],
+            "mensaje": (
+                f"Ejemplar detectado: {resultado['peso_estimado_kg']} kg ({resultado['confianza']*100:.1f}%)"
+            ),
         }
 
     def _dibujar_hud_base(
@@ -614,32 +562,44 @@ class DahuaStreamManager:
         model: Any,
         pixels_per_cm_override: Optional[float] = None,
         validar_bordes: bool = False,
+        channel: Optional[int] = None,
+        subtype: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Captura un fotograma fresco (o conexión directa RTSP si el stream no está activo/fresco)
         y ejecuta inferencia morfométrica estricta, con la inferencia en vivo en pausa.
+
+        V10: `channel`/`subtype` piden un stream concreto sin cambiar la configuración del
+        stream en vivo; el canal térmico se rechaza (RechazoVision `canal_termico`).
         """
         with self.pausa_inferencia_en_vivo():
-            return self._capture_snapshot(model, pixels_per_cm_override, validar_bordes)
+            return self._capture_snapshot(model, pixels_per_cm_override, validar_bordes, channel, subtype)
 
-    def _capture_snapshot(
-        self,
-        model: Any,
-        pixels_per_cm_override: Optional[float],
-        validar_bordes: bool,
-    ) -> Dict[str, Any]:
+    def obtener_fotograma(self, channel: Optional[int] = None, subtype: Optional[int] = None) -> np.ndarray:
+        """Fotograma fresco de la cámara fija sin tocar la configuración del stream en vivo (V10).
+
+        Si el canal/subtipo pedido (por omisión, el del stream) es el del stream activo y su
+        último fotograma tiene ≤2 s, se usa ese; si no, se abre una conexión RTSP puntual a
+        ese canal/subtipo. El canal 2 (térmico) se rechaza con `canal_termico`.
+        """
         frame_to_process = None
         with self._lock:
+            canal = self.channel if channel is None else int(channel)
+            subtipo = self.subtype if subtype is None else int(subtype)
+            mismo_stream = (canal, subtipo) == (self.channel, self.subtype)
             is_fresh = (
-                self.connected
+                mismo_stream
+                and self.connected
                 and self.raw_frame is not None
                 and (time.time() - self.last_frame_time) <= 2.0
             )
             if is_fresh:
                 frame_to_process = self.raw_frame.copy()
+        if canal == CANAL_TERMICO:
+            raise RechazoVision("canal_termico", MENSAJE_CANAL_TERMICO)
 
         if frame_to_process is None:
-            url = self.build_rtsp_url()
+            url = self.build_rtsp_url(canal, subtipo)
             safe_url = mask_rtsp_url(url)
             inicio = time.monotonic()
             cap = abrir_captura_rtsp(url)
@@ -658,15 +618,34 @@ class DahuaStreamManager:
                 frame_to_process = frame
             finally:
                 cap.release()
+            if mismo_stream:
+                with self._lock:
+                    self.ultima_resolucion = (int(frame_to_process.shape[1]), int(frame_to_process.shape[0]))
+        return frame_to_process
 
-        # Solo aplicar override manual si se envió explícitamente (respetando ArUco y calibracion_camara.json)
+    def _capture_snapshot(
+        self,
+        model: Any,
+        pixels_per_cm_override: Optional[float],
+        validar_bordes: bool,
+        channel: Optional[int] = None,
+        subtype: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        frame_to_process = self.obtener_fotograma(channel, subtype)
+
+        # V5: mismos parámetros que el HUD. El override de la petición manda; si no viene, el
+        # de /stream/config (el mismo que usa el HUD); si tampoco, ArUco/calibración del pipeline.
+        override = pixels_per_cm_override if pixels_per_cm_override and pixels_per_cm_override > 0 else None
         return ejecutar_inferencia_morfometrica_sync(
             model=model,
             img_bgr=frame_to_process,
-            pixels_per_cm_override=pixels_per_cm_override,
-            conf_threshold=0.45,
+            pixels_per_cm_override=override if override is not None else self._override_escala(),
+            conf_threshold=CONF_INFERENCIA,
             validar_bordes=validar_bordes,
             xgb_model=self.xgb_model,
+            angulo_vista="cenital",
+            modo_movil=False,
+            camara_id=settings.CAMARA_FIJA_ID,
         )
 
     def get_status(self) -> Dict[str, Any]:

@@ -48,6 +48,7 @@ TALLAS_CM: Dict[str, Tuple[float, float]] = {
     "engorde": (115.0, 34.0),
     "corto": (90.0, 55.0),  # proporción de vista lateral/oblicua
     "diminuto": (10.0, 4.0),  # por debajo de MIN_AREA_PIXELES
+    "pequeno": (40.0, 14.0),  # segundo cerdo con < 30 % del área de un engorde (V8)
 }
 
 
@@ -86,7 +87,7 @@ ESCENAS: Tuple[Escena, ...] = (
            (Cerdo("engorde", (820, 420)),), usar_xgboost=True),
     Escena("E03", "Cenital, tablero, 1280x720, lechón", 1280, 720, 9.0,
            (Cerdo("lechon", (850, 400)),)),
-    Escena("E04", "Vertical 720x1280 con tablero (registra la distorsión V-01)", 720, 1280, 7.0,
+    Escena("E04", "Vertical 720x1280 con tablero (V1: mismo cerdo y escala que E01)", 720, 1280, 7.0,
            (Cerdo("engorde", (380, 840), angulo_deg=90.0),)),
     Escena("E05", "Móvil 3024x4032, tablero, modo_movil", 3024, 4032, 18.0,
            (Cerdo("engorde", (1520, 2700)),), kwargs={"modo_movil": True}),
@@ -94,19 +95,29 @@ ESCENAS: Tuple[Escena, ...] = (
            (Cerdo("engorde", (640, 360)),), tablero=False, kwargs={"pixels_per_cm_override": 7.0}),
     Escena("E07", "Sin tablero, calibración guardada 6.6", 1280, 720, 7.0,
            (Cerdo("engorde", (640, 360)),), tablero=False,
-           calibracion_guardada={"pixels_per_cm_base1280": 6.6, "marcador_id": 0}),
+           calibracion_guardada={"pixels_per_cm_base1280": 6.6, "marcador_id": 0},
+           # V3: la calibración guardada solo se aplica a fotogramas de la cámara fija.
+           kwargs={"camara_id": "dahua_principal"}),
     Escena("E08", "Sin tablero, modo_movil (escala adaptativa)", 1280, 720, 7.0,
            (Cerdo("engorde", (640, 360)),), tablero=False, kwargs={"modo_movil": True}),
-    Escena("E09", "Silueta corta con angulo_vista=auto (factores lateral/oblicuo)", 1280, 720, 7.0,
+    Escena("E09", "Silueta corta con angulo_vista=auto (V6: cenital, sin factores de vista)", 1280, 720, 7.0,
            (Cerdo("corto", (820, 400)),), kwargs={"angulo_vista": "auto"}),
     Escena("E10", "Sin máscara: bbox x FACTOR_OCUPACION_DORSAL", 1280, 720, 7.0,
            (Cerdo("engorde", (820, 420)),), con_mascara=False),
-    Escena("E11", "Dos cerdos: gana el de mayor confianza", 1280, 720, 5.0,
-           (Cerdo("engorde", (800, 180), confianza=0.80), Cerdo("levante", (640, 540), confianza=0.93))),
+    Escena("E11", "Dos cerdos grandes (V8: multiples_cerdos)", 1280, 720, 5.0,
+           (Cerdo("engorde", (800, 180), confianza=0.80), Cerdo("levante", (640, 540), confianza=0.93)),
+           error="más de un cerdo"),
+    Escena("E12", "Segundo cerdo < 30 % y separado: gana el central aunque tenga menor confianza", 1280, 720, 7.0,
+           (Cerdo("engorde", (720, 420), confianza=0.80), Cerdo("pequeno", (1100, 120), confianza=0.95))),
     Escena("R01", "Cerdo tocando el borde con validar_bordes=True", 1280, 720, 7.0,
            (Cerdo("engorde", (1000, 420)),), kwargs={"validar_bordes": True}, error="toca el borde"),
     Escena("R02", "Cerdo por debajo de MIN_AREA_PIXELES", 1280, 720, 5.0,
            (Cerdo("diminuto", (800, 400)),), error="tamaño suficiente"),
+    Escena("R03", "Cerdo pequeño en contacto con el sujeto (V8: cerdos_en_contacto)", 1280, 720, 7.0,
+           (Cerdo("engorde", (720, 420), confianza=0.80), Cerdo("pequeno", (720, 591), confianza=0.95)),
+           error="en contacto"),
+    Escena("R04", "Vista lateral explícita (V6: vista_no_cenital)", 1280, 720, 7.0,
+           (Cerdo("engorde", (820, 420)),), kwargs={"angulo_vista": "lateral"}, error="vista cenital"),
 )
 
 ESCENAS_POR_ID = {e.id: e for e in ESCENAS}
@@ -208,7 +219,7 @@ def cargar_xgboost():
 @contextlib.contextmanager
 def _dobles(escena: Escena, detecciones) -> Iterator[None]:
     resultado = resultado_yolo_falso(detecciones, con_mascara=escena.con_mascara)
-    with mock.patch.object(pipeline, "predict_yolo_safe", lambda model, img_bgr, conf=0.45: resultado), \
+    with mock.patch.object(pipeline, "predict_yolo_safe", lambda model, img_bgr, conf=0.45, **kw: resultado), \
          mock.patch.object(pipeline, "cargar_calibracion_persistente", lambda: escena.calibracion_guardada):
         yield
 

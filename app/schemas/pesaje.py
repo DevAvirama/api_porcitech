@@ -38,7 +38,9 @@ class PesajeCamaraRTSPRequest(BaseModel):
     corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     tamano_marcador_cm: float = Field(10.0, gt=1.0, le=100.0)
-    validar_bordes: bool = False
+    validar_bordes: bool = Field(
+        False, description="Ignorado desde V8 (se acepta por compatibilidad): el borde se valida siempre"
+    )
     persistir: bool = True
     id_local: Optional[UUID] = Field(None, description="UUID v4 del cliente para idempotencia (D1)")
 
@@ -56,9 +58,13 @@ class PesajeCapturaEnVivoRequest(BaseModel):
     corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     persistir: bool = True
     pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
-    validar_bordes: bool = False
-    channel: Optional[int] = Field(1, ge=1, le=2)
-    subtype: Optional[int] = Field(0, ge=0, le=1)
+    validar_bordes: bool = Field(
+        False, description="Ignorado desde V8 (se acepta por compatibilidad): el borde se valida siempre"
+    )
+    channel: Optional[int] = Field(
+        1, ge=1, le=2, description="1 = óptico; 2 (térmico) → 422 canal_termico (V10). No cambia el stream en vivo."
+    )
+    subtype: Optional[int] = Field(0, ge=0, le=1, description="0 = principal; 1 = substream")
     id_local: Optional[UUID] = Field(None, description="UUID v4 del cliente para idempotencia (D1)")
 
 
@@ -82,6 +88,8 @@ class DahuaLiveMetrics(BaseModel):
     total_detectados: int = 0
     mensaje: Optional[str] = None
     timestamp: Optional[str] = None
+    metodo_calibracion: Optional[str] = Field(None, description="Escala usada por el HUD (V5, igual que la captura)")
+    motivo_rechazo: Optional[str] = Field(None, description="Por qué el HUD no muestra peso (mismo código que la captura)")
 
 
 class DahuaLiveStatusResponse(BaseModel):
@@ -104,10 +112,14 @@ class PesajeVisionResponse(BaseModel):
     peso_estimado: Optional[float] = None
     algoritmo_peso: Optional[str] = Field(None, description="'xgboost' o 'alomorfico_huxley'")
     peso_huxley_referencia_kg: Optional[float] = None
-    metodo_calibracion: Optional[str] = Field(
-        None, description="'aruco_en_vivo' | 'manual_parametro' | 'aruco_guardado' | 'adaptativo_movil' | 'fabrica_cenital'"
+    metodo_calibracion: str = Field(
+        ...,
+        description=(
+            "Siempre presente (V9): 'aruco_en_vivo' | 'aruco_guardado' | 'manual_parametro' | "
+            "'adaptativo_movil' | 'fabrica_cenital' | 'no_registrado' (reintento de un pesaje anterior a la Ola 2)"
+        ),
     )
-    angulo_vista: Optional[str] = Field(None, description="'cenital' | 'oblicuo' | 'lateral'")
+    angulo_vista: Optional[str] = Field(None, description="Siempre 'cenital' (V6: las vistas lateral u oblicua se rechazan con 422)")
     pixels_per_cm_utilizado: Optional[float] = None
     aruco_detectado: bool = False
     aruco_id: Optional[int] = None
@@ -135,6 +147,9 @@ class PesajeVisionResponse(BaseModel):
     )
     incertidumbre_kg: Optional[float] = Field(None, description="Incertidumbre del peso estimado (null hasta E4)")
     version_modelo: Optional[str] = Field(None, description="Huella de los pesos que produjeron el peso (yolo-<sha8>+xgb-<sha8>|huxley)")
+    advertencia: Optional[str] = Field(
+        None, description="V7: el peso no está calibrado contra báscula (referencia, no peso oficial)"
+    )
     mensaje: Optional[str] = None
 
     @model_validator(mode="after")
@@ -155,6 +170,8 @@ class CalibracionArUcoResponse(BaseModel):
     resolucion_captura: str
     fecha_calibracion: str
     imagen_anotada_base64: str
+    camara_id: Optional[str] = Field(None, description="Cámara fija a la que pertenece la calibración (V3)")
+    origen: Optional[str] = Field(None, description="'subida' (foto enviada) | 'camara' (fotograma tomado por el servidor)")
 
 
 class CalibracionEstadoResponse(BaseModel):
@@ -167,6 +184,9 @@ class CalibracionEstadoResponse(BaseModel):
     fecha_calibracion: Optional[str] = None
     yolo_activo: bool
     xgboost_activo: bool
+    camara_id: Optional[str] = Field(None, description="Cámara fija dueña de la calibración (V3)")
+    operador: Optional[str] = None
+    origen: Optional[str] = None
 
 
 class PesajeDeleteResponse(BaseModel):

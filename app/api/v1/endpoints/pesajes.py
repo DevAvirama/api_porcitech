@@ -5,6 +5,7 @@ import os
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -49,25 +50,33 @@ from app.schemas.pesaje import (
 from app.vision.pipeline import (
     DEFAULT_MARKER_SIZE_CM,
     DEFAULT_PIXELS_PER_CM_AT_1280,
+    RESOLUCION_NOMINAL_CAMARA_FIJA,
     ImagenDemasiadoGrande,
+    RechazoVision,
+    normalizar_angulo_vista,
+    aspecto_compatible,
+    camara_de_calibracion,
     cargar_calibracion_persistente,
     decodificar_bytes_imagen_sync,
     detectar_marcador_aruco,
     ejecutar_inferencia_morfometrica_sync,
     guardar_calibracion_persistente,
+    parsear_resolucion,
 )
 from app.vision.contrato import (
     FUENTE_CAMARA_RTSP,
     FUENTE_DAHUA_EN_VIVO,
     FUENTES_SUBIDA,
     MetadatosInvalidos,
+    advertencia_peso,
+    camaras_fijas,
     escala_es_medida,
     fuente_por_defecto_subida,
     parsear_metadatos_captura,
     version_modelo,
 )
 from app.vision.rtsp_client import capturar_fotograma_v380_sync
-from app.vision.dahua_stream import dahua_stream_manager
+from app.vision.dahua_stream import CANAL_TERMICO, MENSAJE_CANAL_TERMICO, dahua_stream_manager
 
 logger = logging.getLogger(__name__)
 
@@ -370,7 +379,7 @@ async def _respuesta_vision_reintento(db: AsyncSession, registro: RegistroPeso, 
         fuente=fuente,
         peso_estimado_kg=float(registro.peso_kg),
         algoritmo_peso=registro.algoritmo_peso,
-        metodo_calibracion=registro.metodo_calibracion,
+        metodo_calibracion=registro.metodo_calibracion or "no_registrado",
         angulo_vista=registro.angulo_vista,
         confianza=float(registro.confianza_ia or 0.0),
         area_cm2=float(registro.area_cm2 or 0.0),
@@ -386,6 +395,7 @@ async def _respuesta_vision_reintento(db: AsyncSession, registro: RegistroPeso, 
         escala_medida=escala_es_medida(registro.metodo_calibracion, registro.fuente_captura),
         incertidumbre_kg=registro.incertidumbre_kg,
         version_modelo=registro.version_modelo,
+        advertencia=advertencia_peso(registro.algoritmo_peso),
         reintento=True,
         mensaje="Pesaje ya registrado con este id_local; no se repitió la inferencia.",
     )
@@ -437,6 +447,7 @@ def _construir_respuesta_vision(
         motivo_rechazo=None,
         incertidumbre_kg=meta["incertidumbre_kg"],
         version_modelo=captura.get("version_modelo"),
+        advertencia=advertencia_peso(algoritmo),
         mensaje=f"Detección y estimación de peso exitosa ({angulo_vista or 'cenital'}).",
     )
 
@@ -473,21 +484,39 @@ async def _validar_camara(valor: str, *, es_url: bool = False) -> str:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
 
-def _con_pausa_en_vivo(func: Any, *args: Any) -> Any:
+def _con_pausa_en_vivo(func: Any, *args: Any, **kwargs: Any) -> Any:
     """Corre en el hilo de IA con la inferencia del MJPEG en pausa (S7/A-09)."""
     with dahua_stream_manager.pausa_inferencia_en_vivo():
-        return func(*args)
+        return func(*args, **kwargs)
 
 
-async def _inferir(func: Any, *args: Any) -> Dict[str, Any]:
+async def _inferir(func: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
     """Inferencia en el executor dedicado con tope de 30 s: 503 + Retry-After si no hay hueco
     o no termina; 422 si la imagen no permite estimar el peso."""
     try:
-        return await ejecutor_ia.ejecutar(_con_pausa_en_vivo, func, *args)
+        return await ejecutor_ia.ejecutar(_con_pausa_en_vivo, func, *args, **kwargs)
     except IANoDisponible as exc:
         raise _http_503(exc)
+    except RechazoVision as exc:
+        raise _http_rechazo(exc)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+
+def _canal_de_url_rtsp(url: str) -> Optional[int]:
+    """Canal Dahua de una URL `.../cam/realmonitor?channel=N&subtype=M` (None si no lo indica)."""
+    valores = parse_qs(urlparse(url).query).get("channel")
+    try:
+        return int(valores[0]) if valores else None
+    except ValueError:
+        return None
+
+
+def _http_rechazo(exc: RechazoVision) -> ErrorConCodigo:
+    """422 `{"detail", "codigo", "motivo_rechazo"}` para un rechazo del pipeline (Ola 3)."""
+    return ErrorConCodigo(
+        status.HTTP_422_UNPROCESSABLE_ENTITY, exc.codigo, str(exc), motivo_rechazo=exc.codigo
+    )
 
 
 def _http_503(exc: IANoDisponible) -> HTTPException:
@@ -516,6 +545,9 @@ async def obtener_estado_calibracion(request: Request) -> CalibracionEstadoRespo
     if calib:
         return CalibracionEstadoResponse(
             calibrado=True,
+            camara_id=camara_de_calibracion(calib),
+            operador=calib.get("operador"),
+            origen=calib.get("origen"),
             pixels_per_cm_base1280=float(calib.get("pixels_per_cm_base1280", DEFAULT_PIXELS_PER_CM_AT_1280)),
             tamano_marcador_cm=calib.get("tamano_marcador_cm"),
             marcador_id=calib.get("marcador_id"),
@@ -533,19 +565,81 @@ async def obtener_estado_calibracion(request: Request) -> CalibracionEstadoRespo
     )
 
 
+def _resolucion_referencia_camara_fija() -> Tuple[int, int]:
+    """Aspecto de referencia de la cámara fija: último fotograma leído > calibración vigente > nominal."""
+    ultima = getattr(dahua_stream_manager, "ultima_resolucion", None)
+    if ultima:
+        return tuple(ultima)
+    calib = cargar_calibracion_persistente()
+    if calib and camara_de_calibracion(calib) == settings.CAMARA_FIJA_ID:
+        referencia = parsear_resolucion(calib.get("resolucion_calibracion"))
+        if referencia is not None:
+            return referencia
+    return RESOLUCION_NOMINAL_CAMARA_FIJA
+
+
 @router.post(
     "/calibrar-aruco",
     response_model=CalibracionArUcoResponse,
-    summary="Calibrar escala métrica cm/px con marcador ArUco (HU21)",
-    description="Detecta un marcador ArUco (DICT_4X4_100 / DICT_4X4_50) en una foto cenital, guarda calibracion_camara.json y actualiza el factor px/cm.",
+    summary="Calibrar la escala cm/px de una cámara fija con marcador ArUco (HU21, V3)",
+    description=(
+        "Detecta un marcador ArUco (DICT_4X4_100 / DICT_4X4_50) y guarda la calibración de la cámara "
+        "fija `camara_id` (por omisión `CAMARA_FIJA_ID`) con su resolución, diccionario, fecha, operador "
+        "y origen. Con `desde_camara=true` el servidor toma el fotograma de la propia cámara (recomendado); "
+        "una foto subida debe tener la relación de aspecto de la cámara (422 "
+        "`calibracion_aspecto_incompatible`). La calibración nunca se aplica a fotos subidas a /vision."
+    ),
 )
 async def calibrar_con_aruco(
-    file: UploadFile = File(..., description="Fotografía cenital con marcador ArUco visible"),
+    file: Optional[UploadFile] = File(None, description="Foto cenital de la cámara fija con el marcador ArUco visible"),
     tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM, gt=1.0, le=100.0),
+    camara_id: Optional[str] = Form(None, description="Cámara fija que se calibra (por omisión CAMARA_FIJA_ID)"),
+    desde_camara: bool = Form(False, description="true: el servidor captura el fotograma de la cámara fija (sin file)"),
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(SOLO_ADMIN),
 ) -> CalibracionArUcoResponse:
-    frame = await _leer_y_decodificar_imagen(file)
+    camara = (camara_id or "").strip() or settings.CAMARA_FIJA_ID
+    if camara not in camaras_fijas():
+        raise ErrorConCodigo(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "camara_desconocida",
+            f"camara_id debe ser una cámara fija registrada: {', '.join(sorted(camaras_fijas()))}.",
+        )
+
+    if desde_camara:
+        origen = "camara"
+        try:
+            # Siempre el stream principal óptico (canal 1, subtipo 0): el substream tiene otra
+            # relación de aspecto y su calibración no valdría para las capturas (V3/V10).
+            frame = await ejecutor_captura.ejecutar(
+                dahua_stream_manager.obtener_fotograma,
+                channel=1,
+                subtype=0,
+                timeout=settings.RTSP_CAPTURA_TIMEOUT_SECONDS,
+            )
+        except IANoDisponible as exc:
+            raise _http_503(exc)
+        except (ConnectionError, ValueError) as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    else:
+        if file is None:
+            raise ErrorConCodigo(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "imagen_requerida",
+                "Envíe la foto de la cámara fija con el marcador (file) o use desde_camara=true.",
+            )
+        origen = "subida"
+        frame = await _leer_y_decodificar_imagen(file)
+        alto_foto, ancho_foto = frame.shape[:2]
+        referencia = await asyncio.to_thread(_resolucion_referencia_camara_fija)
+        if not aspecto_compatible(ancho_foto, alto_foto, *referencia):
+            # V3: una foto de móvil (vertical o 4:3) no puede redefinir la escala de la Dahua.
+            raise ErrorConCodigo(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "calibracion_aspecto_incompatible",
+                f"La foto ({ancho_foto}x{alto_foto}) no tiene la relación de aspecto de la cámara {camara} "
+                f"({referencia[0]}x{referencia[1]}). Calibre con un fotograma de esa cámara o use desde_camara=true.",
+            )
 
     resultado = await asyncio.to_thread(detectar_marcador_aruco, frame, tamano_marcador_cm, None, True)
     if resultado is None:
@@ -566,17 +660,21 @@ async def calibrar_con_aruco(
         resultado["marcador_id"],
         resolucion_str,
         resultado["diccionario"],
+        camara_id=camara,
+        operador=current_user.email,
+        origen=origen,
     )
-    await asyncio.to_thread(
-        dahua_stream_manager.update_config,
-        pixels_per_cm=resultado["pixels_per_cm_base1280"],
-    )
-    # Auditoría de quién calibra (S3/A-02); V3 llevará el operador al JSON de calibración.
+    # V3: ya no se fija una escala global en el gestor; se descarta el override manual para
+    # que el HUD y las capturas lean la calibración nueva del archivo.
+    await asyncio.to_thread(dahua_stream_manager.limpiar_override_escala)
+    # Auditoría de quién calibra (S3/A-02); el operador queda también en el JSON (V3).
     logger.warning(
-        "Calibración ArUco aplicada por usuario=%s (%s, rol=%s): %.3f px/cm, resolución=%s, marcador=%s",
+        "Calibración ArUco aplicada por usuario=%s (%s, rol=%s) a la cámara %s (%s): %.3f px/cm, resolución=%s, marcador=%s",
         current_user.id,
         current_user.email,
         current_user.rol,
+        camara,
+        origen,
         resultado["pixels_per_cm_base1280"],
         resolucion_str,
         resultado["marcador_id"],
@@ -598,6 +696,8 @@ async def calibrar_con_aruco(
         resolucion_captura=resolucion_str,
         fecha_calibracion=datos_guardados["fecha_calibracion"],
         imagen_anotada_base64=img_b64,
+        camara_id=camara,
+        origen=origen,
     )
 
 
@@ -605,17 +705,27 @@ async def calibrar_con_aruco(
     "/vision",
     response_model=PesajeVisionResponse,
     summary="Estimar peso desde fotografía (UploadFile)",
-    description="Decodifica la imagen en RAM, detecta ArUco para calibración cm/px, segmenta con YOLO y estima el peso con XGBoost/Huxley.",
+    description=(
+        "Decodifica la imagen en RAM, detecta ArUco para calibración cm/px, segmenta con YOLO y estima el peso. "
+        "Solo vista cenital (V6); los rechazos responden 422 {detail, codigo, motivo_rechazo}."
+    ),
 )
 async def estimar_peso_vision(
     request: Request,
-    file: UploadFile = File(..., description="Fotografía del cerdo desde cualquier ángulo"),
+    file: UploadFile = File(..., description="Fotografía cenital (desde arriba) del cerdo completo"),
     id_cerdo: Optional[uuid.UUID] = Form(None),
     corral_id: Optional[uuid.UUID] = Form(None),
     pixels_per_cm: Optional[float] = Form(None),
-    tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM),
-    angulo_vista: str = Form("auto"),
+    tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM, gt=1.0, le=100.0, description="Lado del marcador ArUco en cm (1, 100]"),
+    angulo_vista: str = Form(
+        "auto",
+        description="Solo vista cenital (V6): 'auto' | 'cenital' | 'superior'; 'lateral' u 'oblicuo' → 422 vista_no_cenital",
+    ),
     modo_movil: bool = Form(False),
+    marcador_requerido: bool = Form(
+        False,
+        description="true: la foto incluye el marcador; si no se detecta → 422 marcador_no_detectado (V9)",
+    ),
     persistir: bool = Form(True),
     id_local: Optional[uuid.UUID] = Form(None, description="UUID v4 del cliente para idempotencia (D1)"),
     tiempo_captura: Optional[FechaCaptura] = Form(
@@ -633,6 +743,11 @@ async def estimar_peso_vision(
 
     if pixels_per_cm is not None and not (1.0 < pixels_per_cm <= 100.0):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="pixels_per_cm debe estar en (1, 100].")
+
+    try:
+        normalizar_angulo_vista(angulo_vista)  # V6: rechazo inmediato, sin leer la imagen ni invocar YOLO
+    except RechazoVision as exc:
+        raise _http_rechazo(exc)
 
     fuente_captura = (fuente_captura or "").strip().lower() or fuente_por_defecto_subida(modo_movil)
     if fuente_captura not in FUENTES_SUBIDA:
@@ -668,6 +783,7 @@ async def estimar_peso_vision(
         tamano_marcador_cm,
         angulo_vista,
         modo_movil,
+        marcador_requerido=marcador_requerido,
     )
 
     captura = _captura(
@@ -800,6 +916,9 @@ async def capturar_peso_en_vivo(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
+    if payload.channel == CANAL_TERMICO:
+        raise _http_rechazo(RechazoVision("canal_termico", MENSAJE_CANAL_TERMICO))
+
     if payload.persistir:
         previa = await _comprobaciones_previas(
             db, payload.id_local, "dahua_en_vivo", id_cerdo=payload.id_cerdo, corral_id=payload.corral_id
@@ -809,23 +928,22 @@ async def capturar_peso_en_vivo(
 
     model = _obtener_modelo(request)
 
-    if payload.channel or payload.subtype is not None:
-        await asyncio.to_thread(
-            dahua_stream_manager.update_config,
-            channel=payload.channel,
-            subtype=payload.subtype,
-        )
-
-    # capture_snapshot ya pausa la inferencia en vivo; los timeouts de FFmpeg acotan la captura.
+    # V10: una captura nunca cambia la configuración del stream en vivo (antes llamaba a
+    # update_config y reiniciaba el MJPEG). Si el canal/subtipo pedido no es el del stream,
+    # capture_snapshot abre una conexión RTSP puntual. Pausa la inferencia en vivo.
     try:
         resultado = await ejecutor_ia.ejecutar(
             dahua_stream_manager.capture_snapshot,
             model,
             payload.pixels_per_cm,
             payload.validar_bordes,
+            payload.channel,
+            payload.subtype,
         )
     except IANoDisponible as exc:
         raise _http_503(exc)
+    except RechazoVision as exc:
+        raise _http_rechazo(exc)
     except (ConnectionError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
@@ -860,6 +978,8 @@ async def estimar_peso_camara_rtsp(
             detail="No está configurada DAHUA_RTSP_URL en el servidor.",
         )
     await _validar_camara(rtsp_url, es_url=True)
+    if _canal_de_url_rtsp(rtsp_url) == CANAL_TERMICO:
+        raise _http_rechazo(RechazoVision("canal_termico", MENSAJE_CANAL_TERMICO))
 
     if payload.persistir:
         previa = await _comprobaciones_previas(
@@ -890,6 +1010,7 @@ async def estimar_peso_camara_rtsp(
         payload.validar_bordes,
         xgb_model,
         payload.tamano_marcador_cm,
+        camara_id=settings.CAMARA_FIJA_ID,
     )
 
     captura = _captura(request, resultado, FUENTE_CAMARA_RTSP)
