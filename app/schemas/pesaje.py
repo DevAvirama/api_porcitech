@@ -104,8 +104,12 @@ class PesajeVisionResponse(BaseModel):
     peso_estimado: Optional[float] = None
     algoritmo_peso: Optional[str] = Field(None, description="'xgboost' o 'alomorfico_huxley'")
     peso_huxley_referencia_kg: Optional[float] = None
-    metodo_calibracion: Optional[str] = Field(
-        None, description="'aruco_en_vivo' | 'manual_parametro' | 'aruco_guardado' | 'adaptativo_movil' | 'fabrica_cenital'"
+    metodo_calibracion: str = Field(
+        ...,
+        description=(
+            "Siempre presente (V9): 'aruco_en_vivo' | 'aruco_guardado' | 'manual_parametro' | "
+            "'adaptativo_movil' | 'fabrica_cenital' | 'no_registrado' (reintento de un pesaje anterior a la Ola 2)"
+        ),
     )
     angulo_vista: Optional[str] = Field(None, description="'cenital' | 'oblicuo' | 'lateral'")
     pixels_per_cm_utilizado: Optional[float] = None

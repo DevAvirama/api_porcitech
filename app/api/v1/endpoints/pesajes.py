@@ -376,7 +376,7 @@ async def _respuesta_vision_reintento(db: AsyncSession, registro: RegistroPeso, 
         fuente=fuente,
         peso_estimado_kg=float(registro.peso_kg),
         algoritmo_peso=registro.algoritmo_peso,
-        metodo_calibracion=registro.metodo_calibracion,
+        metodo_calibracion=registro.metodo_calibracion or "no_registrado",
         angulo_vista=registro.angulo_vista,
         confianza=float(registro.confianza_ia or 0.0),
         area_cm2=float(registro.area_cm2 or 0.0),
@@ -695,9 +695,13 @@ async def estimar_peso_vision(
     id_cerdo: Optional[uuid.UUID] = Form(None),
     corral_id: Optional[uuid.UUID] = Form(None),
     pixels_per_cm: Optional[float] = Form(None),
-    tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM),
+    tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM, gt=1.0, le=100.0, description="Lado del marcador ArUco en cm (1, 100]"),
     angulo_vista: str = Form("auto"),
     modo_movil: bool = Form(False),
+    marcador_requerido: bool = Form(
+        False,
+        description="true: la foto incluye el marcador; si no se detecta → 422 marcador_no_detectado (V9)",
+    ),
     persistir: bool = Form(True),
     id_local: Optional[uuid.UUID] = Form(None, description="UUID v4 del cliente para idempotencia (D1)"),
     tiempo_captura: Optional[FechaCaptura] = Form(
@@ -750,6 +754,7 @@ async def estimar_peso_vision(
         tamano_marcador_cm,
         angulo_vista,
         modo_movil,
+        marcador_requerido=marcador_requerido,
     )
 
     captura = _captura(

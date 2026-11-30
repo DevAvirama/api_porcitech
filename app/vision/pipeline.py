@@ -606,11 +606,14 @@ def ejecutar_inferencia_morfometrica_sync(
     angulo_vista: Optional[str] = "auto",
     modo_movil: bool = False,
     camara_id: Optional[str] = None,
+    marcador_requerido: bool = False,
 ) -> Dict[str, Any]:
     """Inferencia morfométrica de un fotograma.
 
     `camara_id`: cámara fija de la que proviene el fotograma (Dahua/RTSP); None para fotos
     subidas, que nunca usan la calibración guardada (V3).
+    `marcador_requerido`: el cliente fotografió el marcador; si no se detecta se rechaza
+    (422 `marcador_no_detectado`) en vez de degradar en silencio a otra escala (V9).
     """
     alto_orig, ancho_orig = img_bgr.shape[:2]
     img_anotada = img_bgr.copy()
@@ -632,6 +635,12 @@ def ejecutar_inferencia_morfometrica_sync(
     # peso". Con la flag encendida se rechaza antes de invocar YOLO; nunca se llega a la
     # escala adaptativa ni a la de fábrica.
     escala_medida = aruco_detectado or (metodo_calibracion == "aruco_guardado" and camara_id is not None)
+    if marcador_requerido and not aruco_detectado:
+        raise RechazoVision(
+            "marcador_no_detectado",
+            f"No se detectó el marcador ArUco de {tamano_marcador_cm:g} cm en la foto. Verifique que esté "
+            "completo, plano, enfocado, bien iluminado y sin reflejos, y vuelva a capturar.",
+        )
     if settings.VISION_REQUIERE_ESCALA_MEDIDA and not escala_medida:
         if camara_id:
             mensaje = (
