@@ -4,7 +4,6 @@ import logging
 import os
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
 from typing import Any, Dict, List, Optional
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
@@ -30,6 +29,7 @@ from app.models.animal import Animal
 from app.models.corral import Corral
 from app.models.pesaje import RegistroPeso, RegistroPesoIdempotencia
 from app.models.user import Usuario
+from app.services.peso_actual import recalcular_peso_actual
 from app.schemas.pesaje import (
     CalibracionArUcoResponse,
     CalibracionEstadoResponse,
@@ -141,9 +141,16 @@ def _registrar_id_local(db: AsyncSession, id_local: Optional[uuid.UUID], registr
     )
 
 
-async def _commit_idempotente(db: AsyncSession, id_local: Optional[uuid.UUID]) -> Optional[RegistroPeso]:
-    """Confirma la inserción. Si otra petición ganó la PK de `id_local`, devuelve su pesaje."""
+async def _confirmar_pesaje(
+    db: AsyncSession, id_local: Optional[uuid.UUID], id_cerdo: uuid.UUID
+) -> Optional[RegistroPeso]:
+    """Recalcula `peso_actual_kg` (D4) y confirma la inserción.
+
+    Si otra petición ganó la PK de `id_local`, devuelve su pesaje. El recálculo va dentro
+    del `try`: su autoflush es el primer INSERT y puede ser él quien dispare el conflicto.
+    """
     try:
+        await recalcular_peso_actual(db, id_cerdo)
         await db.commit()
     except IntegrityError:
         await db.rollback()
@@ -219,11 +226,15 @@ async def _persistir_pesaje_vision(
     )
     db.add(registro)
     _registrar_id_local(db, id_local, registro)
-    animal.peso_actual_kg = Decimal(str(round(peso, 2)))
-    existente = await _commit_idempotente(db, id_local)
+    existente = await _confirmar_pesaje(db, id_local, id_cerdo)
     if existente is not None:
         return existente
-    return {"id_registro": nuevo_id, "tiempo": tiempo, "peso_actual_kg": round(peso, 2)}
+    peso_actual = animal.peso_actual_kg
+    return {
+        "id_registro": nuevo_id,
+        "tiempo": tiempo,
+        "peso_actual_kg": float(peso_actual) if peso_actual is not None else None,
+    }
 
 
 async def _comprobaciones_previas(
@@ -834,7 +845,7 @@ async def estimar_peso_camara_rtsp(
     "/{id_registro}",
     response_model=PesajeDeleteResponse,
     summary="Anular un pesaje anómalo",
-    description="Elimina la fila de registro_pesos y recalcula animales.peso_actual_kg con el pesaje restante más reciente.",
+    description="Elimina la fila de registro_pesos y recalcula animales.peso_actual_kg con el pesaje restante más reciente (null si no queda ninguno).",
 )
 async def delete_pesaje(
     id_registro: uuid.UUID,
@@ -877,24 +888,14 @@ async def delete_pesaje(
         )
     )
 
-    ultimo = await db.execute(
-        select(RegistroPeso.peso_kg)
-        .where(RegistroPeso.id_cerdo == id_cerdo)
-        .order_by(desc(RegistroPeso.tiempo))
-        .limit(1)
-    )
-    peso_restante = ultimo.scalar_one_or_none()
-    nuevo_peso = round(float(peso_restante), 2) if peso_restante is not None else 0.00
-
-    animal = await db.get(Animal, id_cerdo)
-    if animal:
-        animal.peso_actual_kg = Decimal(str(nuevo_peso))
+    # D4: el más reciente por `tiempo` entre los restantes; sin pesajes → NULL (decisión G).
+    nuevo_peso = await recalcular_peso_actual(db, id_cerdo)
 
     await db.commit()
     return PesajeDeleteResponse(
         id_registro=id_registro,
         id_cerdo=id_cerdo,
-        peso_actual_kg=nuevo_peso,
+        peso_actual_kg=float(nuevo_peso) if nuevo_peso is not None else None,
         mensaje="Pesaje anulado y peso actual recalculado.",
     )
 
@@ -959,10 +960,8 @@ async def create_pesaje_manual(
     db.add(nuevo_registro)
     _registrar_id_local(db, pesaje_in.id_local, nuevo_registro)
 
-    # 4. Actualización en tabla animales
-    animal.peso_actual_kg = Decimal(str(round(pesaje_in.peso_kg, 2)))
-
-    existente = await _commit_idempotente(db, pesaje_in.id_local)
+    # 4. peso_actual_kg = pesaje más reciente por `tiempo` (D4), no el último en llegar
+    existente = await _confirmar_pesaje(db, pesaje_in.id_local, pesaje_in.id_cerdo)
     if existente is not None:
         return await _respuesta_manual_reintento(db, existente)
 

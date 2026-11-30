@@ -164,7 +164,7 @@ class CalibracionEstadoResponse(BaseModel):
 class PesajeDeleteResponse(BaseModel):
     id_registro: UUID
     id_cerdo: UUID
-    peso_actual_kg: float
+    peso_actual_kg: Optional[float] = Field(None, description="Peso del pesaje restante más reciente; null si no queda ninguno (D4)")
     mensaje: str
 
 
