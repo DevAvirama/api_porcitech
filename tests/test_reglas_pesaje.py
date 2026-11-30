@@ -282,3 +282,17 @@ def test_reintento_de_id_local_se_resuelve_aunque_el_animal_ya_no_este_activo(cl
     resp = _manual(client, escenario, id_local=str(id_local))
     assert resp.status_code == 201, resp.text
     assert resp.json()["reintento"] is True and resp.json()["id_registro"] == str(previo.id_registro)
+
+
+def test_manual_rechaza_metodo_ia_vision_retirado(client, db, escenario):
+    resp = _manual(client, escenario, metodo="ia_vision")
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"][0]["loc"] == ["body", "metodo"]
+    assert _registros(db) == []
+
+
+@pytest.mark.parametrize("metodo", ["manual", "vision_ai", "bascula_digital"])
+def test_manual_conserva_metodos_canonicos(client, escenario, metodo):
+    resp = _manual(client, escenario, metodo=metodo)
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["metodo"] == metodo

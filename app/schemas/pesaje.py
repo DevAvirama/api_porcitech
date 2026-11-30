@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Literal
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class BoundingBoxSchema(BaseModel):
@@ -191,19 +191,27 @@ class PesajeDeleteResponse(BaseModel):
     mensaje: str
 
 
+MetodoPesaje = Literal["manual", "vision_ai", "bascula_digital"]
+
+
 class PesajeManualCreate(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
     corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     peso_kg: float = Field(
         ..., gt=0, description="Peso en kg; el servidor admite PESO_MIN_KG–PESO_MAX_KG (GET /pesajes/limites)"
     )
-    metodo: Optional[str] = Field("manual", description="Método utilizado ('manual', 'bascula_digital' o 'vision_ai')")
+    metodo: Optional[MetodoPesaje] = Field("manual", description="Método de pesaje")
     tiempo: Optional[datetime] = Field(
         None,
         description="Marca de tiempo del pesaje en ISO 8601 con zona horaria obligatoria (por omisión, hora actual).",
     )
     observaciones: Optional[str] = Field(None, description="Observaciones adicionales")
     id_local: Optional[UUID] = Field(None, description="UUID v4 local para idempotencia offline")
+
+    @field_validator("metodo", mode="before")
+    @classmethod
+    def _normalizar_metodo(cls, valor: Any) -> Any:
+        return valor.strip().lower() if isinstance(valor, str) else valor
 
 
 class PesajeResponse(BaseModel):
@@ -212,7 +220,7 @@ class PesajeResponse(BaseModel):
     id_cerdo: UUID
     corral_id: UUID
     peso_kg: float
-    metodo: str
+    metodo: MetodoPesaje
     confianza_ia: Optional[float] = None
     area_cm2: Optional[float] = None
     largo_cm: Optional[float] = None

@@ -1172,13 +1172,7 @@ async def create_pesaje_manual(
 
     # 3. Formatear y persistir registro en TimescaleDB
     tiempo_pesaje = pesaje_in.tiempo or datetime.now(timezone.utc)
-    raw_metodo = (pesaje_in.metodo or "manual").strip().lower()
-    if raw_metodo == "ia_vision":
-        metodo_val = "vision_ai"
-    elif raw_metodo in ("manual", "bascula_digital", "vision_ai"):
-        metodo_val = raw_metodo
-    else:
-        metodo_val = "manual"
+    metodo_val = pesaje_in.metodo or "manual"
     nuevo_id = uuid.uuid4()
 
     nuevo_registro = RegistroPeso(
@@ -1231,7 +1225,7 @@ async def _respuesta_manual_reintento(db: AsyncSession, registro: RegistroPeso) 
         id_cerdo=registro.id_cerdo,
         corral_id=registro.corral_id,
         peso_kg=float(registro.peso_kg),
-        metodo="vision_ai" if registro.metodo == "ia_vision" else registro.metodo,
+        metodo=registro.metodo,
         confianza_ia=float(registro.confianza_ia) if registro.confianza_ia is not None else None,
         area_cm2=float(registro.area_cm2) if registro.area_cm2 is not None else None,
         largo_cm=float(registro.largo_cm) if registro.largo_cm is not None else None,

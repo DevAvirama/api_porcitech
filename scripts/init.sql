@@ -28,7 +28,7 @@ BEGIN
     END IF;
 
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'metodo_pesaje_enum') THEN
-        CREATE TYPE metodo_pesaje_enum AS ENUM ('manual', 'vision_ai', 'ia_vision', 'bascula_digital');
+        CREATE TYPE metodo_pesaje_enum AS ENUM ('manual', 'vision_ai', 'bascula_digital');
     END IF;
 
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'tipo_fase_corral_enum') THEN
@@ -56,8 +56,6 @@ END $$;
 ALTER TYPE estado_animal_enum ADD VALUE IF NOT EXISTS 'enfermo';
 ALTER TYPE estado_animal_enum ADD VALUE IF NOT EXISTS 'descarte';
 ALTER TYPE estado_animal_enum ADD VALUE IF NOT EXISTS 'reemplazo';
-
-ALTER TYPE metodo_pesaje_enum ADD VALUE IF NOT EXISTS 'ia_vision';
 
 ALTER TYPE tipo_fase_corral_enum ADD VALUE IF NOT EXISTS 'destete';
 ALTER TYPE tipo_fase_corral_enum ADD VALUE IF NOT EXISTS 'engorde';
@@ -513,9 +511,23 @@ ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS metadatos_captura JSONB;
 CREATE INDEX IF NOT EXISTS idx_registro_pesos_pesaje_bascula
     ON registro_pesos (id_pesaje_bascula) WHERE id_pesaje_bascula IS NOT NULL;
 
--- 4.18 Ola 2 · `vision_ai` es el único valor canónico de IA. Backfill idempotente;
--- el valor `ia_vision` se retira del enum en la migración *contract* (Ola 5, D6).
-UPDATE registro_pesos SET metodo = 'vision_ai' WHERE metodo = 'ia_vision';
+-- 4.18 Ola 5 · D6: contraer el enum y convertir los datos en la misma transacción.
+-- La nueva columna sigue en la hipertabla y la vista continua usa tiempo, corral y peso.
+DO $$
+BEGIN
+    LOCK TABLE registro_pesos IN ACCESS EXCLUSIVE MODE;
+    IF EXISTS (
+        SELECT 1 FROM pg_enum
+        WHERE enumtypid = 'metodo_pesaje_enum'::regtype AND enumlabel = 'ia_vision'
+    ) THEN
+        ALTER TYPE metodo_pesaje_enum RENAME TO metodo_pesaje_enum_anterior;
+        CREATE TYPE metodo_pesaje_enum AS ENUM ('manual', 'vision_ai', 'bascula_digital');
+        ALTER TABLE registro_pesos
+            ALTER COLUMN metodo TYPE metodo_pesaje_enum
+            USING (CASE metodo::text WHEN 'ia_vision' THEN 'vision_ai' ELSE metodo::text END)::metodo_pesaje_enum;
+        DROP TYPE metodo_pesaje_enum_anterior;
+    END IF;
+END $$;
 
 -- 4.19 Ola 2 · D1: idempotencia de pesajes por `id_local` (UUID del móvil).
 -- La hipertabla no admite un índice único sobre `id_local` sin incluir `tiempo`, y un
