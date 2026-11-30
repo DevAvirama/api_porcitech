@@ -28,11 +28,18 @@ class InferenciaVisionResponse(BaseModel):
 class PesajeCamaraRTSPRequest(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
     corral_id: UUID = Field(..., description="UUID del corral del cerdo")
-    rtsp_url: Optional[str] = Field(None, description="URL RTSP de la cámara Dahua TPC-BF")
     pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     tamano_marcador_cm: float = Field(10.0, gt=1.0, le=100.0)
     validar_bordes: bool = False
     persistir: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _rechazar_rtsp_url(cls, data):
+        # S4/A-03: la cámara la fija la configuración del servidor, nunca el cliente.
+        if isinstance(data, dict) and data.get("rtsp_url") is not None:
+            raise ValueError("rtsp_url ya no se acepta: la cámara se configura en el servidor (DAHUA_RTSP_URL).")
+        return data
 
 
 class PesajeCapturaEnVivoRequest(BaseModel):

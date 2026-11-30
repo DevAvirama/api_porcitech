@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     DAHUA_RTSP_URL: str = "rtsp://admin:admin123@192.168.1.108:554/cam/realmonitor?channel=1&subtype=0"
     DAHUA_SUBSTREAM_RTSP_URL: str = "rtsp://admin:admin123@192.168.1.108:554/cam/realmonitor?channel=1&subtype=1"
     DAHUA_THERMAL_RTSP_URL: str = "rtsp://admin:admin123@192.168.1.108:554/cam/realmonitor?channel=2&subtype=0"
+    # S4/A-03: cámaras adicionales permitidas (IPs, CIDR o nombres, separados por comas).
+    # DAHUA_CAMERA_IP y los hosts de DAHUA_*_RTSP_URL siempre están permitidos.
+    CAMARAS_PERMITIDAS: str = ""
 
     # Parámetros de Calibración Geométrica y Alométrica
     DEFAULT_REF_WIDTH: int = 1280

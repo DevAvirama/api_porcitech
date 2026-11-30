@@ -1,13 +1,11 @@
 import asyncio
 import base64
-import ipaddress
 import logging
 import os
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -22,6 +20,8 @@ from app.api.deps import (
     get_usuario_stream,
     require_roles,
 )
+from app.core.camaras import CamaraNoPermitida, validar_host_camara, validar_url_rtsp
+from app.core.config import settings
 from app.core.security import STREAM_TICKET_TTL_SECONDS, create_stream_ticket
 from app.models.animal import Animal
 from app.models.corral import Corral
@@ -170,41 +170,12 @@ def _construir_respuesta_vision(
 MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 
 
-def _validate_camera_host(host: str) -> str:
-    """Valida que el host/IP de cámara sea válido y no apunte a loopback o metadata cloud."""
-    clean = (host or "").strip()
-    if not clean or any(c.isspace() or c in "@/?" for c in clean):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Dirección de cámara inválida.",
-        )
-    if clean.lower() == "localhost":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No se permite conectar cámaras a direcciones loopback.",
-        )
+async def _validar_camara(valor: str, *, es_url: bool = False) -> str:
+    """Allowlist de cámaras (S4/A-03) con resolución DNS fuera del event loop; 422 si no está."""
     try:
-        ip_obj = ipaddress.ip_address(clean)
-        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="La IP de la cámara apunta a un rango reservado o de enlace local no permitido.",
-            )
-    except ValueError:
-        pass
-    return clean
-
-
-def _validate_rtsp_url(rtsp_url: str) -> str:
-    """Valida esquema RTSP/RTSPS y previene SSRF hacia loopback/metadata."""
-    parsed = urlparse(rtsp_url)
-    if parsed.scheme.lower() not in ("rtsp", "rtsps") or not parsed.hostname:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="La URL de la cámara debe usar estrictamente el protocolo rtsp:// o rtsps:// con host válido.",
-        )
-    _validate_camera_host(parsed.hostname)
-    return rtsp_url
+        return await asyncio.to_thread(validar_url_rtsp if es_url else validar_host_camara, valor)
+    except CamaraNoPermitida as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
 
 def _encode_jpeg_b64(frame: Any, quality: int = 88) -> str:
@@ -478,7 +449,7 @@ async def update_stream_config(
         current_user.id, current_user.email, payload.channel, payload.subtype,
         payload.camera_ip, payload.pixels_per_cm,
     )
-    safe_ip = _validate_camera_host(payload.camera_ip) if payload.camera_ip else None
+    safe_ip = await _validar_camara(payload.camera_ip) if payload.camera_ip else None
     await asyncio.to_thread(
         dahua_stream_manager.update_config,
         ip=safe_ip,
@@ -545,13 +516,14 @@ async def estimar_peso_camara_rtsp(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
-    rtsp_url = (payload.rtsp_url or getattr(settings, "DAHUA_RTSP_URL", None) or os.getenv("DAHUA_RTSP_URL") or os.getenv("V380_RTSP_URL") or "").strip()
+    # S4/A-03: solo la cámara configurada en el servidor (el cliente ya no envía rtsp_url).
+    rtsp_url = (settings.DAHUA_RTSP_URL or os.getenv("V380_RTSP_URL") or "").strip()
     if not rtsp_url:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No se indicó rtsp_url ni está configurada DAHUA_RTSP_URL.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No está configurada DAHUA_RTSP_URL en el servidor.",
         )
-    _validate_rtsp_url(rtsp_url)
+    await _validar_camara(rtsp_url, es_url=True)
 
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
