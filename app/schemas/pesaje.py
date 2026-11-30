@@ -36,7 +36,6 @@ CORRAL_OPCIONAL = (
 class PesajeCamaraRTSPRequest(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
     corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
-    pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     tamano_marcador_cm: float = Field(10.0, gt=1.0, le=100.0)
     validar_bordes: bool = Field(
         False, description="Ignorado desde V8 (se acepta por compatibilidad): el borde se valida siempre"
@@ -57,7 +56,6 @@ class PesajeCapturaEnVivoRequest(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
     corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     persistir: bool = True
-    pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     validar_bordes: bool = Field(
         False, description="Ignorado desde V8 (se acepta por compatibilidad): el borde se valida siempre"
     )
@@ -75,7 +73,6 @@ class DahuaStreamConfigRequest(BaseModel):
     camera_password: Optional[str] = Field(None, max_length=128)
     channel: Optional[int] = Field(None, ge=1, le=2)
     subtype: Optional[int] = Field(None, ge=0, le=1)
-    pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
 
 
 class DahuaLiveMetrics(BaseModel):
@@ -115,8 +112,8 @@ class PesajeVisionResponse(BaseModel):
     metodo_calibracion: str = Field(
         ...,
         description=(
-            "Siempre presente (V9): 'aruco_en_vivo' | 'aruco_guardado' | 'manual_parametro' | "
-            "'adaptativo_movil' | 'fabrica_cenital' | 'no_registrado' (reintento de un pesaje anterior a la Ola 2)"
+            "Siempre presente (V9): 'aruco_en_vivo' | 'aruco_guardado' | "
+            "'fabrica_cenital' (flag de escala apagada); un reintento puede traer un método histórico"
         ),
     )
     angulo_vista: Optional[str] = Field(None, description="Siempre 'cenital' (V6: las vistas lateral u oblicua se rechazan con 422)")

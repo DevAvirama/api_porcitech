@@ -4,7 +4,7 @@ import logging
 import os
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
@@ -231,7 +231,7 @@ def _validar_peso(peso: float, *, estimado: bool = False) -> None:
     if estimado:
         detalle = (
             f"Peso estimado fuera de rango fisiológico ({peso} kg; admitido {PESO_MIN_KG}–{PESO_MAX_KG} kg). "
-            "No se persistió. Revise el factor de calibración pixels_per_cm o la altura de la cámara."
+            "Revise el marcador ArUco o la calibración de la cámara."
         )
     else:
         detalle = f"peso_kg debe estar entre {PESO_MIN_KG} y {PESO_MAX_KG} kg (recibido {peso})."
@@ -536,6 +536,14 @@ def _http_rechazo(exc: RechazoVision) -> ErrorConCodigo:
     )
 
 
+def _validar_sin_override_escala(campos: Mapping[str, Any]) -> None:
+    if "pixels_per_cm" in campos:
+        raise _http_rechazo(RechazoVision(
+            "pixels_per_cm_retirado",
+            "pixels_per_cm ya no se acepta. Use un marcador ArUco o la calibración de la cámara fija.",
+        ))
+
+
 def _http_503(exc: IANoDisponible) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -683,7 +691,6 @@ async def calibrar_con_aruco(
     )
     # V3: ya no se fija una escala global en el gestor; se descarta el override manual para
     # que el HUD y las capturas lean la calibración nueva del archivo.
-    await asyncio.to_thread(dahua_stream_manager.limpiar_override_escala)
     # Auditoría de quién calibra (S3/A-02); el operador queda también en el JSON (V3).
     logger.warning(
         "Calibración ArUco aplicada por usuario=%s (%s, rol=%s) a la cámara %s (%s): %.3f px/cm, resolución=%s, marcador=%s",
@@ -732,7 +739,6 @@ async def estimar_peso_vision(
     file: UploadFile = File(..., description="Fotografía cenital (desde arriba) del cerdo completo"),
     id_cerdo: Optional[uuid.UUID] = Form(None),
     corral_id: Optional[uuid.UUID] = Form(None),
-    pixels_per_cm: Optional[float] = Form(None),
     tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM, gt=1.0, le=100.0, description="Lado del marcador ArUco en cm (1, 100]"),
     angulo_vista: str = Form(
         "auto",
@@ -764,8 +770,7 @@ async def estimar_peso_vision(
         if reintento is not None:
             return reintento
 
-    if pixels_per_cm is not None and not (1.0 < pixels_per_cm <= 100.0):
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="pixels_per_cm debe estar en (1, 100].")
+    _validar_sin_override_escala(await request.form())
 
     try:
         normalizar_angulo_vista(angulo_vista)  # V6: rechazo inmediato, sin leer la imagen ni invocar YOLO
@@ -806,13 +811,9 @@ async def estimar_peso_vision(
         ejecutar_inferencia_morfometrica_sync,
         model,
         img_bgr,
-        pixels_per_cm,
-        0.45,
-        False,
-        xgb_model,
-        tamano_marcador_cm,
-        angulo_vista,
-        modo_movil,
+        xgb_model=xgb_model,
+        tamano_marcador_cm=tamano_marcador_cm,
+        angulo_vista=angulo_vista,
         marcador_requerido=marcador_requerido,
     )
 
@@ -859,8 +860,7 @@ async def live_stream_dahua(
     subtype: int = Query(0, ge=0, le=1, description="Subtipo (0=Principal 1080P, 1=Substream fluido)"),
     current_user: Usuario = Depends(get_usuario_stream),
 ):
-    # Un GET de lectura no modifica la calibración global (S3/A-02): `pixels_per_cm` ya no se
-    # acepta aquí (FastAPI ignora el parámetro si un cliente viejo lo sigue enviando).
+    _validar_sin_override_escala(request.query_params)
     model = getattr(request.app.state, "yolo_model", None) or getattr(request.app.state, "model", None)
     xgb_model = getattr(request.app.state, "xgb_model", None)
     if model and dahua_stream_manager.yolo_model is None:
@@ -909,14 +909,15 @@ async def get_stream_status(
     summary="Actualizar configuración de la cámara Dahua",
 )
 async def update_stream_config(
+    request: Request,
     payload: DahuaStreamConfigRequest,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(SOLO_ADMIN),
 ):
+    _validar_sin_override_escala(await request.json())
     logger.warning(
-        "Configuración de stream Dahua modificada por usuario=%s (%s): canal=%s subtipo=%s ip=%s ppc=%s",
-        current_user.id, current_user.email, payload.channel, payload.subtype,
-        payload.camera_ip, payload.pixels_per_cm,
+        "Configuración de stream Dahua modificada por usuario=%s (%s): canal=%s subtipo=%s ip=%s",
+        current_user.id, current_user.email, payload.channel, payload.subtype, payload.camera_ip,
     )
     safe_ip = await _validar_camara(payload.camera_ip) if payload.camera_ip else None
     await asyncio.to_thread(
@@ -927,7 +928,6 @@ async def update_stream_config(
         password=payload.camera_password,
         channel=payload.channel,
         subtype=payload.subtype,
-        pixels_per_cm=payload.pixels_per_cm,
     )
     status_data = await asyncio.to_thread(dahua_stream_manager.get_status)
     return {"message": "Configuración de streaming actualizada", "status": status_data}
@@ -946,6 +946,7 @@ async def capturar_peso_en_vivo(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
+    _validar_sin_override_escala(await request.json())
     if payload.channel == CANAL_TERMICO:
         raise _http_rechazo(RechazoVision("canal_termico", MENSAJE_CANAL_TERMICO))
 
@@ -965,10 +966,9 @@ async def capturar_peso_en_vivo(
         resultado = await ejecutor_ia.ejecutar(
             dahua_stream_manager.capture_snapshot,
             model,
-            payload.pixels_per_cm,
-            payload.validar_bordes,
-            payload.channel,
-            payload.subtype,
+            validar_bordes=payload.validar_bordes,
+            channel=payload.channel,
+            subtype=payload.subtype,
         )
     except IANoDisponible as exc:
         raise _http_503(exc)
@@ -1000,6 +1000,7 @@ async def estimar_peso_camara_rtsp(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
+    _validar_sin_override_escala(await request.json())
     # S4/A-03: solo la cámara configurada en el servidor (el cliente ya no envía rtsp_url).
     rtsp_url = (settings.DAHUA_RTSP_URL or os.getenv("V380_RTSP_URL") or "").strip()
     if not rtsp_url:
@@ -1035,11 +1036,9 @@ async def estimar_peso_camara_rtsp(
         ejecutar_inferencia_morfometrica_sync,
         model,
         frame_bgr,
-        payload.pixels_per_cm,
-        0.45,
-        payload.validar_bordes,
-        xgb_model,
-        payload.tamano_marcador_cm,
+        validar_bordes=payload.validar_bordes,
+        xgb_model=xgb_model,
+        tamano_marcador_cm=payload.tamano_marcador_cm,
         camara_id=settings.CAMARA_FIJA_ID,
     )
 

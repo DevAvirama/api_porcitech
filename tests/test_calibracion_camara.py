@@ -81,7 +81,7 @@ def test_foto_subida_nunca_usa_la_calibracion_guardada(con_calibracion):
     con_calibracion(CALIB_1280)
     escala = pipeline.resolver_escala(_lienzo(1280, 720), dibujar=False, camara_id=None)
     assert escala.metodo == "fabrica_cenital"
-    assert escala.base_ppc_1280 == pytest.approx(pipeline.DEFAULT_PIXELS_PER_CM_AT_1280)
+    assert escala.ppc_efectivo == pytest.approx(pipeline.DEFAULT_PIXELS_PER_CM_AT_1280)
 
 
 def test_camara_fija_usa_su_calibracion_en_otra_resolucion(con_calibracion):
@@ -168,7 +168,7 @@ def test_foto_de_movil_no_altera_la_escala_de_la_dahua(client, admin, dahua, gua
     assert resp.status_code == 422, resp.text
     assert resp.json()["codigo"] == "calibracion_aspecto_incompatible"
     assert guardados == []
-    assert dahua.overrides_limpiados == 0 and dahua.llamadas_update_config == []
+    assert dahua.llamadas_update_config == []
 
 
 def test_foto_16_9_de_la_camara_fija_se_guarda_con_metadatos(client, admin, dahua, guardados, monkeypatch):
@@ -181,7 +181,6 @@ def test_foto_16_9_de_la_camara_fija_se_guarda_con_metadatos(client, admin, dahu
     assert args[3] == "1920x1080"
     assert kwargs == {"camara_id": FIJA, "operador": admin.email, "origen": "subida"}
     # Ya no se fija una escala global en el gestor: se descarta el override.
-    assert dahua.overrides_limpiados == 1
     assert all("pixels_per_cm" not in c for c in dahua.llamadas_update_config)
 
 

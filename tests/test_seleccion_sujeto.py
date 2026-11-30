@@ -110,6 +110,6 @@ def test_sin_reintento_con_umbral_bajo(monkeypatch):
     monkeypatch.setattr(pipeline, "predict_yolo_safe", _yolo)
     monkeypatch.setattr(pipeline, "cargar_calibracion_persistente", lambda: None)
     with pytest.raises(pipeline.RechazoVision) as info:
-        pipeline.ejecutar_inferencia_morfometrica_sync(model=None, img_bgr=np.zeros((720, 1280, 3), np.uint8))
+        pipeline.ejecutar_inferencia_morfometrica_sync(model=None, img_bgr=cargar_png(ESCENAS_POR_ID["E01"]))
     assert info.value.codigo == "sin_deteccion"
     assert umbrales == [0.45]

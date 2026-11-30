@@ -1,7 +1,7 @@
 {
   "metadatos": {
-    "generado": "2026-11-30T16:22:56+00:00",
-    "commit_base": "d1f3b9d",
+    "generado": "2026-11-30T19:35:57+00:00",
+    "commit_base": "bf7064e",
     "python": "3.14.10",
     "opencv": "5.0.0",
     "numpy": "2.5.2",
@@ -77,7 +77,7 @@
       }
     },
     "E05": {
-      "descripcion": "Móvil 3024x4032, tablero, modo_movil",
+      "descripcion": "Móvil 3024x4032, tablero",
       "resultado": {
         "peso_estimado_kg": 122.46,
         "peso_huxley_referencia_kg": 122.46,
@@ -94,21 +94,8 @@
       }
     },
     "E06": {
-      "descripcion": "Sin tablero, pixels_per_cm manual",
-      "resultado": {
-        "peso_estimado_kg": 121.25,
-        "peso_huxley_referencia_kg": 121.25,
-        "largo_cm": 114.86,
-        "ancho_cm": 34.0,
-        "ancho_toracico_cm": 34.0,
-        "area_cm2": 3250.06,
-        "pixels_per_cm_utilizado": 7.0,
-        "algoritmo_peso": "alomorfico_huxley",
-        "metodo_calibracion": "manual_parametro",
-        "angulo_vista": "cenital",
-        "aruco_detectado": false,
-        "aruco_id": null
-      }
+      "descripcion": "Cámara fija sin tablero ni calibración",
+      "error": "La cámara dahua_principal no tiene una calibración ArUco aplicable a este fotograma y no hay marcador en la escena: no se estima un peso sin escala medida. Calibre la cámara."
     },
     "E07": {
       "descripcion": "Sin tablero, calibración guardada 6.6",
@@ -128,21 +115,8 @@
       }
     },
     "E08": {
-      "descripcion": "Sin tablero, modo_movil (escala adaptativa)",
-      "resultado": {
-        "peso_estimado_kg": 48.08,
-        "peso_huxley_referencia_kg": 48.08,
-        "largo_cm": 74.0,
-        "ancho_cm": 21.91,
-        "ancho_toracico_cm": 21.91,
-        "area_cm2": 1349.08,
-        "pixels_per_cm_utilizado": 10.865,
-        "algoritmo_peso": "alomorfico_huxley",
-        "metodo_calibracion": "adaptativo_movil",
-        "angulo_vista": "cenital",
-        "aruco_detectado": false,
-        "aruco_id": null
-      }
+      "descripcion": "Foto subida sin tablero",
+      "error": "No se pudo medir la escala de esta foto: incluya el marcador ArUco (tablero) completo y visible junto al cerdo. No se estima un peso sin escala medida."
     },
     "E09": {
       "descripcion": "Silueta corta con angulo_vista=auto (V6: cenital, sin factores de vista)",

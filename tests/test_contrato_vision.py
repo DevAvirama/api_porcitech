@@ -255,11 +255,27 @@ def test_peso_fuera_de_rango_lleva_codigo(client, db, escenario, inferencia):
     assert _registros(db) == []
 
 
-def test_errores_http_existentes_conservan_su_formato(client, escenario):
-    """Los HTTPException sin código siguen devolviendo solo `detail`."""
-    resp = client.post(URL, files=IMAGEN, data={"pixels_per_cm": "500"}, headers=escenario["headers"])
-    assert resp.status_code == 422
-    assert resp.json() == {"detail": "pixels_per_cm debe estar en (1, 100]."}
+@pytest.mark.parametrize("valor", ["7.0", "500", "no-numérico", ""])
+def test_vision_rechaza_el_campo_retirado_pixels_per_cm(client, escenario, inferencia, valor):
+    resp = _enviar(client, escenario, pixels_per_cm=valor, persistir="false")
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["codigo"] == resp.json()["motivo_rechazo"] == "pixels_per_cm_retirado"
+    assert "ArUco" in resp.json()["detail"]
+    assert inferencia["llamadas"] == 0
+
+
+@pytest.mark.parametrize("ruta", ["capturar-en-vivo", "camara-rtsp", "stream/config"])
+def test_dahua_rechaza_el_campo_retirado_pixels_per_cm(client, db, escenario, dahua, ruta):
+    admin = nuevo_usuario("administrador")
+    db.sembrar(admin)
+    resp = client.post(
+        f"/api/v1/pesajes/{ruta}",
+        json={"id_cerdo": str(escenario["animal"].id), "pixels_per_cm": 7.0},
+        headers=bearer(token_acceso(admin)),
+    )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["codigo"] == "pixels_per_cm_retirado"
+    assert not dahua.capturas and not dahua.llamadas_update_config
 
 
 # ---------------------------------------------------------------------------

@@ -23,7 +23,7 @@ def sin_flags_en_entorno(monkeypatch):
 
 def test_valores_por_defecto_de_vision(sin_flags_en_entorno):
     s = Settings(_env_file=None)
-    assert s.VISION_REQUIERE_ESCALA_MEDIDA is False
+    assert s.VISION_REQUIERE_ESCALA_MEDIDA is True
     assert s.WEB_PESAJE_FOTO_HABILITADO is False
     assert s.MOVIL_PESAJE_IA_PERSISTIR is False
     # V7 (Ola 3): XGBoost apagado en todos los entornos.

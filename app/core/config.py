@@ -75,12 +75,9 @@ class Settings(BaseSettings):
     # =========================================================================
     # Feature flags de visión (PLAN_MEJORAS §3).
     # =========================================================================
-    # V2 / Ola 5: sin referencia medida (ArUco/tablero en la imagen, o calibración de la
-    # cámara fija) responder 422 `escala_no_determinable` en lugar de usar escala
-    # adaptativa, de fábrica o un pixels_per_cm manual. Se consulta en cada inferencia
-    # (pipeline.ejecutar_inferencia_morfometrica_sync). Encender solo en la Ola 5, cuando
-    # la web ya no envíe pixels_per_cm (V4) y el móvil maneje el 422 (V9-MOV).
-    VISION_REQUIERE_ESCALA_MEDIDA: bool = False
+    # V2: sin referencia medida (ArUco en la imagen o calibración de la cámara fija)
+    # se devuelve 422 escala_no_determinable. En false se admite la escala de fábrica.
+    VISION_REQUIERE_ESCALA_MEDIDA: bool = True
     # V7 / V-04, C-03: el XGBoost de weights/ se entrenó con datos sintéticos generados por
     # la propia fórmula de Huxley (≈61 kg constantes por debajo de ~59 kg, satura en
     # ≈183 kg). Apagado en todos los entornos: el peso sale de Huxley con la advertencia

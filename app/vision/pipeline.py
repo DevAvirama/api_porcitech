@@ -398,8 +398,7 @@ class EscalaResuelta:
     """Escala métrica de UNA imagen (V1/V-01): px/cm en la resolución recibida y su origen."""
 
     ppc_efectivo: float  # px/cm en la imagen tal como llegó
-    base_ppc_1280: float  # la misma escala referida a 1280 px de ancho
-    metodo: str  # aruco_en_vivo | manual_parametro | aruco_guardado | fabrica_cenital
+    metodo: str  # aruco_en_vivo | aruco_guardado | fabrica_cenital
     aruco_detectado: bool = False
     aruco_id: Optional[int] = None
 
@@ -416,13 +415,12 @@ def ppc_para_ancho(base_ppc_1280: float, ancho_px: int) -> float:
 def resolver_escala(
     img: np.ndarray,
     tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
-    pixels_per_cm_override: Optional[float] = None,
     dibujar: bool = True,
     camara_id: Optional[str] = None,
 ) -> EscalaResuelta:
     """Única fuente de la escala px/cm del pipeline (V1): `/vision`, capturas Dahua/RTSP y HUD.
 
-    Prioridad: ArUco en la imagen > override explícito > calibración guardada > fábrica.
+    Prioridad: ArUco en la imagen > calibración guardada > fábrica (con V2 apagada).
     Con ArUco se usa el px/cm MEDIDO en esta imagen, sin normalizar por el ancho ni
     desnormalizar por el lado mayor (ese par de conversiones era el defecto V-01 en fotos
     verticales: −45 % a −70 % de peso).
@@ -436,7 +434,6 @@ def resolver_escala(
     if resultado_aruco is not None:
         return EscalaResuelta(
             ppc_efectivo=float(resultado_aruco["pixels_per_cm_medido"]),
-            base_ppc_1280=float(resultado_aruco["pixels_per_cm_base1280"]),
             metodo="aruco_en_vivo",
             aruco_detectado=True,
             aruco_id=resultado_aruco["marcador_id"],
@@ -445,21 +442,16 @@ def resolver_escala(
     metodo = "fabrica_cenital"
     base_ppc = float(DEFAULT_PIXELS_PER_CM_AT_1280)
     aruco_id: Optional[int] = None
-    if pixels_per_cm_override and pixels_per_cm_override > 0:
-        base_ppc = float(pixels_per_cm_override)
-        metodo = "manual_parametro"
-    else:
-        calib = cargar_calibracion_persistente()
-        aplicable, motivo = calibracion_aplicable(calib, camara_id, ancho, alto)
-        if aplicable:
-            base_ppc = float(calib["pixels_per_cm_base1280"])
-            metodo = "aruco_guardado"
-            aruco_id = calib.get("marcador_id")
-        elif camara_id and calib:
-            logger.warning("Calibración guardada no aplicable a la cámara %s: %s.", camara_id, motivo)
+    calib = cargar_calibracion_persistente() if camara_id else None
+    aplicable, motivo = calibracion_aplicable(calib, camara_id, ancho, alto)
+    if aplicable:
+        base_ppc = float(calib["pixels_per_cm_base1280"])
+        metodo = "aruco_guardado"
+        aruco_id = calib.get("marcador_id")
+    elif camara_id and calib:
+        logger.warning("Calibración guardada no aplicable a la cámara %s: %s.", camara_id, motivo)
     return EscalaResuelta(
         ppc_efectivo=ppc_para_ancho(base_ppc, ancho),
-        base_ppc_1280=base_ppc,
         metodo=metodo,
         aruco_id=aruco_id,
     )
@@ -761,12 +753,10 @@ def analizar_fotograma(
     model: Any,
     img_bgr: np.ndarray,
     *,
-    pixels_per_cm_override: Optional[float] = None,
     conf_threshold: float = CONF_INFERENCIA,
     xgb_model: Optional[Any] = None,
     tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
     angulo_vista: Optional[str] = "cenital",
-    modo_movil: bool = False,
     camara_id: Optional[str] = None,
     marcador_requerido: bool = False,
     img_anotada: Optional[np.ndarray] = None,
@@ -787,18 +777,15 @@ def analizar_fotograma(
     escala = resolver_escala(
         img_anotada if img_anotada is not None else img_bgr,
         tamano_marcador_cm=tamano_marcador_cm,
-        pixels_per_cm_override=pixels_per_cm_override,
         dibujar=img_anotada is not None,
         camara_id=camara_id,
     )
     metodo_calibracion = escala.metodo
-    base_ppc = escala.base_ppc_1280
     aruco_detectado = escala.aruco_detectado
     aruco_id = escala.aruco_id
     pixels_per_cm_efectivo = escala.ppc_efectivo
     # V2: "si la escala no se midió en esta captura, o en esta cámara fija calibrada, no hay
-    # peso". Con la flag encendida se rechaza antes de invocar YOLO; nunca se llega a la
-    # escala adaptativa ni a la de fábrica.
+    # peso". Con la flag encendida se rechaza antes de invocar YOLO.
     escala_medida = aruco_detectado or (metodo_calibracion == "aruco_guardado" and camara_id is not None)
     if marcador_requerido and not aruco_detectado:
         raise RechazoVision(
@@ -818,8 +805,6 @@ def analizar_fotograma(
                 "y visible junto al cerdo. No se estima un peso sin escala medida."
             )
         raise RechazoVision("escala_no_determinable", mensaje)
-    # Relación imagen/1280 implícita en la escala (solo la usa la escala adaptativa heredada).
-    factor_resolucion = pixels_per_cm_efectivo / base_ppc if base_ppc > 0 else 0.0
     if pixels_per_cm_efectivo <= 0:
         raise ValueError("El factor de calibración pixels_per_cm debe ser mayor a 0.")
 
@@ -829,25 +814,10 @@ def analizar_fotograma(
     principal_sil, otras = seleccionar_sujeto(siluetas, ancho_orig, alto_orig)
 
     # 3. Medidas del sujeto elegido.
-    ppc_local = pixels_per_cm_efectivo
-    metodo_local = metodo_calibracion
-    largo_px = principal_sil["largo_px"]
-    # Escala adaptativa heredada (solo móvil sin referencia y con la flag de V2 apagada;
-    # se elimina en la Ola 5): ajusta la escala si el largo implícito sale de 58–132 cm.
-    if modo_movil and not aruco_detectado and pixels_per_cm_override is None:
-        largo_norm_1280 = largo_px / max(factor_resolucion, 0.25)
-        largo_implicito_cm = largo_norm_1280 / max(base_ppc, 0.1)
-        if largo_implicito_cm > 132.0:
-            ppc_local = (largo_norm_1280 / 118.0) * factor_resolucion
-            metodo_local = "adaptativo_movil"
-        elif largo_implicito_cm < 58.0:
-            ppc_local = (largo_norm_1280 / 74.0) * factor_resolucion
-            metodo_local = "adaptativo_movil"
-
-    largo_cm = round(largo_px / ppc_local, 2)
-    ancho_cm = round(principal_sil["ancho_px"] / ppc_local, 2)
-    ancho_toracico_cm = round(principal_sil["ancho_torax_px"] / ppc_local, 2)
-    area_cm2 = round(principal_sil["area_px2"] / (ppc_local ** 2), 2)
+    largo_cm = round(principal_sil["largo_px"] / pixels_per_cm_efectivo, 2)
+    ancho_cm = round(principal_sil["ancho_px"] / pixels_per_cm_efectivo, 2)
+    ancho_toracico_cm = round(principal_sil["ancho_torax_px"] / pixels_per_cm_efectivo, 2)
+    area_cm2 = round(principal_sil["area_px2"] / (pixels_per_cm_efectivo ** 2), 2)
     ratio_aspecto = round(largo_cm / max(ancho_cm, 0.01), 2)
     vector_xgboost = [area_cm2, largo_cm, ancho_cm, ancho_toracico_cm, ratio_aspecto] + principal_sil["momentos_hu"]
     # Solo usar XGBoost cuando existe máscara real de segmentación (evita alimentar Hu=[0]*7)
@@ -865,18 +835,17 @@ def analizar_fotograma(
         "largo_cm": largo_cm,
         "ancho_cm": ancho_cm,
         "ancho_toracico_cm": ancho_toracico_cm,
-        "metodo_calibracion": metodo_local,
-        "ppc_efectivo": ppc_local,
+        "metodo_calibracion": metodo_calibracion,
+        "ppc_efectivo": pixels_per_cm_efectivo,
     }
 
-    ppc_final = float(ppc_local)
     resultado = {
         "peso_estimado_kg": principal["peso_estimado_kg"],
         "algoritmo_peso": principal["algoritmo_peso"],
         "peso_huxley_referencia_kg": principal["peso_huxley_referencia_kg"],
-        "metodo_calibracion": metodo_local,
+        "metodo_calibracion": metodo_calibracion,
         "angulo_vista": angulo_final,
-        "pixels_per_cm_utilizado": round(ppc_final, 3),
+        "pixels_per_cm_utilizado": round(pixels_per_cm_efectivo, 3),
         "aruco_detectado": aruco_detectado,
         "aruco_id": aruco_id,
         "confianza": principal["confianza"],
@@ -890,9 +859,9 @@ def analizar_fotograma(
             "x2": round(principal["x2"], 1),
             "y2": round(principal["y2"], 1),
             "resolucion": f"{ancho_orig}x{alto_orig}",
-            "pixels_per_cm": round(ppc_final, 3),
+            "pixels_per_cm": round(pixels_per_cm_efectivo, 3),
             "algoritmo_peso": principal["algoritmo_peso"],
-            "metodo_calibracion": metodo_local,
+            "metodo_calibracion": metodo_calibracion,
             "angulo_vista": angulo_final,
             "aruco_detectado": aruco_detectado,
             "aruco_id": aruco_id,
@@ -905,13 +874,11 @@ def analizar_fotograma(
 def ejecutar_inferencia_morfometrica_sync(
     model: YOLO,
     img_bgr: np.ndarray,
-    pixels_per_cm_override: Optional[float] = None,
     conf_threshold: float = CONF_INFERENCIA,
     validar_bordes: bool = False,
     xgb_model: Optional[Any] = None,
     tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
     angulo_vista: Optional[str] = "auto",
-    modo_movil: bool = False,
     camara_id: Optional[str] = None,
     marcador_requerido: bool = False,
 ) -> Dict[str, Any]:
@@ -927,12 +894,10 @@ def ejecutar_inferencia_morfometrica_sync(
     analisis = analizar_fotograma(
         model,
         img_bgr,
-        pixels_per_cm_override=pixels_per_cm_override,
         conf_threshold=conf_threshold,
         xgb_model=xgb_model,
         tamano_marcador_cm=tamano_marcador_cm,
         angulo_vista=angulo_vista,
-        modo_movil=modo_movil,
         camara_id=camara_id,
         marcador_requerido=marcador_requerido,
         img_anotada=img_anotada,

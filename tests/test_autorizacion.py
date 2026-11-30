@@ -275,11 +275,11 @@ def test_s3_control_stream_live_responde_con_token(client, admin):
     assert resp.headers["content-type"].startswith("multipart/x-mixed-replace")
 
 
-def test_s3_stream_live_no_modifica_pixels_per_cm(client, dahua, admin):
+def test_stream_live_rechaza_pixels_per_cm(client, dahua, admin):
     resp = client.get(f"{API}/pesajes/stream/live?pixels_per_cm=42", headers=bearer(token_acceso(admin)))
-    assert resp.status_code == 200, resp.text
-    cambios = [c for c in dahua.llamadas_update_config if c.get("pixels_per_cm") is not None]
-    assert not cambios, f"Un GET de /stream/live cambió la calibración global: {cambios}"
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["codigo"] == "pixels_per_cm_retirado"
+    assert not dahua.llamadas_update_config
 
 
 # ---------------------------------------------------------------------------
