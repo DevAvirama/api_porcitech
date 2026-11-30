@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.idempotency import lock_id_local
-from app.api.deps import get_current_user_optional, get_db, resolve_user_or_fallback
+from app.api.deps import get_current_user, get_db
 from app.models.animal import Animal
 from app.models.corral import Corral
 from app.models.reproduccion import (
@@ -137,7 +137,7 @@ async def list_servicios(
 async def create_servicio(
     body: ReproduccionServicioCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
     """
     Registra un nuevo servicio de monta natural o inseminación artificial.
@@ -179,7 +179,7 @@ async def create_servicio(
                 detail=f"Macho con id '{body.macho_id}' no encontrado",
             )
 
-    tecnico_id = await resolve_user_or_fallback(db, current_user, role="veterinario")
+    tecnico_id = current_user.id
 
     nuevo_servicio = ReproduccionServicio(
         hembra_id=body.hembra_id,
@@ -210,13 +210,12 @@ async def update_servicio(
     id: uuid.UUID,
     body: ServicioUpdate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
     """
     Actualiza el estado de confirmación / diagnóstico de preñez de un servicio reproductivo.
     Si el diagnóstico es 'positiva', actualiza automáticamente el estado de la cerda a 'gestacion'.
     """
-    await resolve_user_or_fallback(db, current_user, role="veterinario")
 
     valid_estados = ["pendiente", "positiva", "negativa", "repetida"]
     clean_estado = body.estado_confirmacion.strip().lower()
@@ -296,7 +295,7 @@ async def list_partos(
 async def create_parto(
     body: ReproduccionPartoCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
     """
     Registra un parto asistido vinculado opcionalmente a su servicio de monta/inseminación.
@@ -350,7 +349,7 @@ async def create_parto(
                 detail=f"Corral con id '{body.corral_maternidad_id}' no encontrado",
             )
 
-    atendido_id = await resolve_user_or_fallback(db, current_user, role="veterinario")
+    atendido_id = current_user.id
     fecha_parto_dt = body.fecha_parto or datetime.now(timezone.utc)
 
     nuevo_parto = ReproduccionParto(
@@ -418,7 +417,7 @@ async def list_destetes(
 async def create_destete(
     body: ReproduccionDesteteCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
     """
     Registra el destete de una camada, calculando los días de lactancia transcurridos.
@@ -477,7 +476,7 @@ async def create_destete(
             diff_days = (fecha_des - parto_date).days
             calculated_lactancia = max(0, diff_days)
 
-    operario_id = await resolve_user_or_fallback(db, current_user, role="operario")
+    operario_id = current_user.id
 
     nuevo_destete = ReproduccionDestete(
         parto_id=body.parto_id,

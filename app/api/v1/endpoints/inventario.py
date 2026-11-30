@@ -7,7 +7,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
-from app.api.deps import get_current_user_optional, get_db, resolve_user_or_fallback
+from app.api.deps import get_current_user, get_db
 from app.models.inventario import (
     InventarioCategoria,
     InventarioItem,
@@ -201,13 +201,13 @@ async def list_items(
 async def create_item(
     item_in: InventarioItemCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
     """
     Registra un nuevo artículo de inventario. El SKU se genera automáticamente si no se envía
     y, si llega stock inicial, se crea su primer lote y la entrada correspondiente en el Kardex.
     """
-    user_id = await resolve_user_or_fallback(db, current_user)
+    user_id = current_user.id
 
     cat_query = select(InventarioCategoria).where(InventarioCategoria.id == item_in.categoria_id)
     cat_res = await db.execute(cat_query)
@@ -444,7 +444,7 @@ async def list_movimientos(
 async def register_movimiento(
     mov_in: MovimientoInventarioCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
     """
     Registra una entrada, salida o ajuste en el Kardex y actualiza atómicamente el stock del ítem.
@@ -514,7 +514,7 @@ async def register_movimiento(
             detail=f"Tipo de movimiento no válido: '{mov_in.tipo_movimiento}'. Debe ser: entrada_compra, salida_consumo, ajuste_merma o devolucion",
         )
 
-    user_id = await resolve_user_or_fallback(db, current_user)
+    user_id = current_user.id
 
     nuevo_movimiento = MovimientoInventario(
         item_id=item.id,

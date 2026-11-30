@@ -1,14 +1,12 @@
 """
-T2 / M-20 — Pruebas de autorización por ruta (S1, S2, S3).
+T2 / M-20 — Pruebas de autorización por ruta (S1, S2, S3, S5).
 
 Corren sin PostgreSQL ni best.pt: `get_db` se sustituye por `FakeSession` y toda
 la E/S de visión por dobles (ver `conftest.py`).
 
-Los casos que hoy fallan por un defecto conocido van en `xfail(strict=True,
-raises=AssertionError)`: un error de configuración del test (excepción distinta
-de AssertionError) se reporta como fallo, no como xfail; y cuando el defecto se
-corrija la prueba pasará (XPASS) y el modo estricto obligará a retirar la marca.
-Cada grupo tiene un control que pasa hoy con el mismo montaje.
+Nacieron en la Ola 0 con los defectos marcados como `xfail(strict=True)`; la Ola 1
+(S1–S3) los corrigió y retiró todas las marcas: cualquier regresión falla en CI.
+Cada grupo tiene un control positivo con el mismo montaje.
 """
 import re
 import uuid
@@ -33,11 +31,6 @@ from tests.fakes import (
 API = "/api/v1"
 
 
-def _xfail(defecto: str, reason: str):
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"{defecto}: {reason}")
-
-
-XFAIL_S3 = _xfail("S3/A-02", "falta RBAC o existe fallback anónimo; se corrige en S3 (Ola 1)")
 
 
 # ---------------------------------------------------------------------------
@@ -227,13 +220,33 @@ def test_s3_control_administrador_no_recibe_403(client, admin, accion):
     assert resp.status_code not in (401, 403), f"{accion}: {resp.status_code} {resp.text}"
 
 
-@XFAIL_S3
 @pytest.mark.parametrize("accion", MUTACIONES_RESTRINGIDAS)
 def test_s3_operario_recibe_403(client, db, accion):
     operario = nuevo_usuario("operario")
     db.sembrar(operario)
     resp = _peticion(client, accion, headers=bearer(token_acceso(operario)))
     assert resp.status_code == 403, f"El operario ejecutó {accion} ({resp.status_code})"
+
+
+@pytest.mark.parametrize(("accion", "esperado_403"), [
+    ("calibrar-aruco", True),
+    ("stream/config", True),
+    ("delete-pesaje", False),
+])
+def test_s3_veterinario_solo_puede_borrar_pesajes(client, db, accion, esperado_403):
+    veterinario = nuevo_usuario("veterinario")
+    db.sembrar(veterinario)
+    resp = _peticion(client, accion, headers=bearer(token_acceso(veterinario)))
+    if esperado_403:
+        assert resp.status_code == 403, f"El veterinario ejecutó {accion} ({resp.status_code})"
+    else:
+        assert resp.status_code not in (401, 403), f"{accion}: {resp.status_code} {resp.text}"
+
+
+def test_s3_no_queda_fallback_anonimo_en_deps():
+    import app.api.deps as deps
+
+    assert not hasattr(deps, "resolve_user_or_fallback")
 
 
 ACCIONES_ANONIMAS = MUTACIONES_RESTRINGIDAS + ["vision", "manual", "capturar-en-vivo", "camara-rtsp"]
@@ -262,7 +275,6 @@ def test_s3_control_stream_live_responde_con_token(client, admin):
     assert resp.headers["content-type"].startswith("multipart/x-mixed-replace")
 
 
-@XFAIL_S3
 def test_s3_stream_live_no_modifica_pixels_per_cm(client, dahua, admin):
     resp = client.get(f"{API}/pesajes/stream/live?pixels_per_cm=42", headers=bearer(token_acceso(admin)))
     assert resp.status_code == 200, resp.text

@@ -1,4 +1,3 @@
-import logging
 import uuid
 from typing import AsyncGenerator, Callable, List, Optional
 from fastapi import Depends, HTTPException, Query, status
@@ -6,12 +5,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.security import decode_access_token, decode_stream_ticket
 from app.db.session import get_db
 from app.models.user import Usuario
 
-logger = logging.getLogger(__name__)
 
 # Esquema de autenticación Bearer para tokens JWT en cabeceras HTTP
 security_scheme = HTTPBearer(auto_error=True)
@@ -172,56 +169,11 @@ async def get_usuario_stream(
     return user
 
 
-async def resolve_user_or_fallback(
-    db: AsyncSession,
-    current_user: Optional[Usuario] = None,
-    role: Optional[str] = None,
-) -> uuid.UUID:
-    """
-    Resuelve el UUID del usuario para transacciones de auditoría.
-    Si hay usuario autenticado vía JWT, devuelve su ID de forma prioritaria.
-    Si la petición carece de cabecera de autenticación (pruebas locales o contingencia):
-    - En modo producción (ENVIRONMENT == "production"): Arroja HTTP 401 Unauthorized estricto.
-    - En modo desarrollo/pruebas: Busca el primer usuario activo en la BD con el rol indicado
-      para salvaguardar la integridad referencial sin interrumpir las operaciones.
-    """
-    if current_user and current_user.id:
-        return current_user.id
-
-    if settings.ENVIRONMENT.lower() == "production":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Autenticación requerida. No se permite fallback anónimo en entorno de producción.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    logger.warning(
-        "Aviso de seguridad [DEV]: Petición sin token JWT resuelta con usuario fallback para rol=%s",
-        role or "cualquiera",
-    )
-
-    base_query = select(Usuario.id).where(Usuario.activo.is_(True), Usuario.deleted_at.is_(None))
-    if role:
-        role_res = await db.execute(base_query.where(Usuario.rol == role).limit(1))
-        user_id = role_res.scalar_one_or_none()
-        if user_id:
-            return user_id
-
-    any_res = await db.execute(base_query.limit(1))
-    any_user_id = any_res.scalar_one_or_none()
-    if any_user_id:
-        return any_user_id
-
-    # Fallback ID semilla (admin general)
-    return uuid.UUID("b1eebc99-9c0b-4ef8-bb6d-6bb9bd380a22")
-
-
 __all__ = [
     "get_db",
     "get_current_user",
     "get_current_user_optional",
     "get_usuario_stream",
-    "resolve_user_or_fallback",
     "require_roles",
     "security_scheme",
     "optional_security_scheme",
