@@ -250,6 +250,16 @@ def predict_yolo_safe(
         return model.predict(**kwargs)
 
 
+class RechazoVision(ValueError):
+    """La imagen no permite un peso válido. La API responde 422 con
+    `{"detail", "codigo", "motivo_rechazo"}` (Ola 3). Hereda de ValueError para que los
+    llamadores que ya tratan ValueError como 422 sigan funcionando."""
+
+    def __init__(self, codigo: str, mensaje: str) -> None:
+        super().__init__(mensaje)
+        self.codigo = codigo
+
+
 class ImagenNoValida(ValueError):
     """El contenido no es un JPEG/PNG decodificable (la API responde 422)."""
 
@@ -618,6 +628,22 @@ def ejecutar_inferencia_morfometrica_sync(
     aruco_detectado = escala.aruco_detectado
     aruco_id = escala.aruco_id
     pixels_per_cm_efectivo = escala.ppc_efectivo
+    # V2: "si la escala no se midió en esta captura, o en esta cámara fija calibrada, no hay
+    # peso". Con la flag encendida se rechaza antes de invocar YOLO; nunca se llega a la
+    # escala adaptativa ni a la de fábrica.
+    escala_medida = aruco_detectado or (metodo_calibracion == "aruco_guardado" and camara_id is not None)
+    if settings.VISION_REQUIERE_ESCALA_MEDIDA and not escala_medida:
+        if camara_id:
+            mensaje = (
+                f"La cámara {camara_id} no tiene una calibración ArUco aplicable a este fotograma y no "
+                "hay marcador en la escena: no se estima un peso sin escala medida. Calibre la cámara."
+            )
+        else:
+            mensaje = (
+                "No se pudo medir la escala de esta foto: incluya el marcador ArUco (tablero) completo "
+                "y visible junto al cerdo. No se estima un peso sin escala medida."
+            )
+        raise RechazoVision("escala_no_determinable", mensaje)
     # Relación imagen/1280 implícita en la escala (solo la usa la escala adaptativa heredada).
     factor_resolucion = pixels_per_cm_efectivo / base_ppc if base_ppc > 0 else 0.0
     if pixels_per_cm_efectivo <= 0:
@@ -628,7 +654,8 @@ def ejecutar_inferencia_morfometrica_sync(
     if (not resultados or len(resultados[0].boxes) == 0) and conf_threshold > 0.22:
         resultados = predict_yolo_safe(model, img_bgr, conf=0.22)
     if not resultados or len(resultados[0].boxes) == 0:
-        raise ValueError(
+        raise RechazoVision(
+            "sin_deteccion",
             "No se detectó ningún ejemplar porcino en la fotografía. "
             "Intente enfocar al animal completo con mejor iluminación."
         )
@@ -748,8 +775,10 @@ def ejecutar_inferencia_morfometrica_sync(
 
     if not candidatos:
         if descartados_borde > 0:
-            raise ValueError("El porcino toca el borde del encuadre. Capture cuando esté centrado.")
-        raise ValueError("No se detectó ningún ejemplar porcino con tamaño suficiente en la imagen.")
+            raise RechazoVision("cerdo_en_borde", "El porcino toca el borde del encuadre. Capture cuando esté centrado.")
+        raise RechazoVision(
+            "area_insuficiente", "No se detectó ningún ejemplar porcino con tamaño suficiente en la imagen."
+        )
 
     candidatos.sort(key=lambda c: c["confianza"], reverse=True)
     principal = candidatos[0]

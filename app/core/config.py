@@ -74,10 +74,13 @@ class Settings(BaseSettings):
 
     # =========================================================================
     # Feature flags de visión (PLAN_MEJORAS §3). Los valores por defecto
-    # preservan la conducta actual; todavía ningún código las consulta.
+    # preservan la conducta actual.
     # =========================================================================
-    # V2 / Ola 5: sin referencia medida (ArUco/tablero) responder 422
-    # `escala_no_determinable` en lugar de usar escala adaptativa o de fábrica.
+    # V2 / Ola 5: sin referencia medida (ArUco/tablero en la imagen, o calibración de la
+    # cámara fija) responder 422 `escala_no_determinable` en lugar de usar escala
+    # adaptativa, de fábrica o un pixels_per_cm manual. Se consulta en cada inferencia
+    # (pipeline.ejecutar_inferencia_morfometrica_sync). Encender solo en la Ola 5, cuando
+    # la web ya no envíe pixels_per_cm (V4) y el móvil maneje el 422 (V9-MOV).
     VISION_REQUIERE_ESCALA_MEDIDA: bool = False
     # V11: pestaña de pesaje por foto subida en la web. Pasa a false en V11 y
     # solo vuelve a true tras superar la puerta T2.

@@ -51,6 +51,7 @@ from app.vision.pipeline import (
     DEFAULT_PIXELS_PER_CM_AT_1280,
     RESOLUCION_NOMINAL_CAMARA_FIJA,
     ImagenDemasiadoGrande,
+    RechazoVision,
     aspecto_compatible,
     camara_de_calibracion,
     cargar_calibracion_persistente,
@@ -491,8 +492,17 @@ async def _inferir(func: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
         return await ejecutor_ia.ejecutar(_con_pausa_en_vivo, func, *args, **kwargs)
     except IANoDisponible as exc:
         raise _http_503(exc)
+    except RechazoVision as exc:
+        raise _http_rechazo(exc)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+
+def _http_rechazo(exc: RechazoVision) -> ErrorConCodigo:
+    """422 `{"detail", "codigo", "motivo_rechazo"}` para un rechazo del pipeline (Ola 3)."""
+    return ErrorConCodigo(
+        status.HTTP_422_UNPROCESSABLE_ENTITY, exc.codigo, str(exc), motivo_rechazo=exc.codigo
+    )
 
 
 def _http_503(exc: IANoDisponible) -> HTTPException:
@@ -898,6 +908,8 @@ async def capturar_peso_en_vivo(
         )
     except IANoDisponible as exc:
         raise _http_503(exc)
+    except RechazoVision as exc:
+        raise _http_rechazo(exc)
     except (ConnectionError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
