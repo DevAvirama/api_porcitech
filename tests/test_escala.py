@@ -69,7 +69,7 @@ def test_largo_cm_invariante_a_la_resolucion(monkeypatch, ancho, alto, ppc, cerd
     monkeypatch.setattr(
         pipeline,
         "predict_yolo_safe",
-        lambda model, img_bgr, conf=0.45: _resultado_yolo_falso(contorno),
+        lambda model, img_bgr, conf=0.45, **kw: _resultado_yolo_falso(contorno),
     )
     # Aisla la prueba de cualquier calibración persistida en disco.
     monkeypatch.setattr(pipeline, "cargar_calibracion_persistente", lambda: None)
@@ -92,7 +92,7 @@ def test_largo_cm_invariante_a_la_resolucion(monkeypatch, ancho, alto, ppc, cerd
 def test_v1_escala_aruco_es_la_medida_en_la_imagen(monkeypatch):
     """V1: con marcador, `pixels_per_cm_utilizado` es el px/cm medido, sin factores de resolución."""
     img, contorno = _escena_sintetica(720, 1280, 10.0, True)
-    monkeypatch.setattr(pipeline, "predict_yolo_safe", lambda model, img_bgr, conf=0.45: _resultado_yolo_falso(contorno))
+    monkeypatch.setattr(pipeline, "predict_yolo_safe", lambda model, img_bgr, conf=0.45, **kw: _resultado_yolo_falso(contorno))
     monkeypatch.setattr(pipeline, "cargar_calibracion_persistente", lambda: None)
     resultado = pipeline.ejecutar_inferencia_morfometrica_sync(
         model=None, img_bgr=img, tamano_marcador_cm=TAMANO_MARCADOR_CM, angulo_vista="cenital"

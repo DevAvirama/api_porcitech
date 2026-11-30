@@ -752,36 +752,43 @@ def _dibujar_silueta(
         )
 
 
-def ejecutar_inferencia_morfometrica_sync(
-    model: YOLO,
+# V5: HUD en vivo y captura usan el mismo umbral y el mismo tamaño de entrada de YOLO.
+CONF_INFERENCIA = 0.45
+IMGSZ_INFERENCIA = 640
+
+
+def analizar_fotograma(
+    model: Any,
     img_bgr: np.ndarray,
+    *,
     pixels_per_cm_override: Optional[float] = None,
-    conf_threshold: float = 0.45,
-    validar_bordes: bool = False,
+    conf_threshold: float = CONF_INFERENCIA,
     xgb_model: Optional[Any] = None,
     tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
-    angulo_vista: Optional[str] = "auto",
+    angulo_vista: Optional[str] = "cenital",
     modo_movil: bool = False,
     camara_id: Optional[str] = None,
     marcador_requerido: bool = False,
+    img_anotada: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """Inferencia morfométrica de un fotograma.
+    """Núcleo único de la estimación (V5): lo usan `/vision`, las capturas Dahua/RTSP y el HUD.
 
-    `camara_id`: cámara fija de la que proviene el fotograma (Dahua/RTSP); None para fotos
-    subidas, que nunca usan la calibración guardada (V3).
-    `marcador_requerido`: el cliente fotografió el marcador; si no se detecta se rechaza
-    (422 `marcador_no_detectado`) en vez de degradar en silencio a otra escala (V9).
-    `validar_bordes`: se acepta por compatibilidad y se ignora; el borde se valida siempre (V8).
+    Escala (V1/V3/V2/V9) → vista cenital (V6) → YOLO (`conf` 0,45, `imgsz` 640) → sujeto y
+    validación de la escena (V8) → medidas y peso. No codifica imágenes: si se pasa
+    `img_anotada`, solo dibuja ahí el marcador ArUco detectado.
+
+    Devuelve {"resultado": dict de la respuesta (sin imagen), "principal": silueta medida,
+    "otras": cerdos pequeños aceptados}. Lanza RechazoVision si no hay un peso válido.
     """
     alto_orig, ancho_orig = img_bgr.shape[:2]
     angulo_final = normalizar_angulo_vista(angulo_vista)  # V6: 422 vista_no_cenital antes de todo
-    img_anotada = img_bgr.copy()
 
     # 1. Escala métrica (V1): una sola función para todos los canales.
     escala = resolver_escala(
-        img_anotada,
+        img_anotada if img_anotada is not None else img_bgr,
         tamano_marcador_cm=tamano_marcador_cm,
         pixels_per_cm_override=pixels_per_cm_override,
+        dibujar=img_anotada is not None,
         camara_id=camara_id,
     )
     metodo_calibracion = escala.metodo
@@ -817,7 +824,7 @@ def ejecutar_inferencia_morfometrica_sync(
         raise ValueError("El factor de calibración pixels_per_cm debe ser mayor a 0.")
 
     # 2. Detección y segmentación (V8: un solo umbral, sin reintento con conf=0.22).
-    resultados = predict_yolo_safe(model, img_bgr, conf=conf_threshold)
+    resultados = predict_yolo_safe(model, img_bgr, conf=conf_threshold, imgsz=IMGSZ_INFERENCIA)
     siluetas = extraer_siluetas(resultados)
     principal_sil, otras = seleccionar_sujeto(siluetas, ancho_orig, alto_orig)
 
@@ -862,22 +869,12 @@ def ejecutar_inferencia_morfometrica_sync(
         "ppc_efectivo": ppc_local,
     }
 
-    # 4. Anotación: el sujeto en verde con su peso; otros cerdos pequeños (<30 %) en gris.
-    for otra in otras:
-        _dibujar_silueta(img_anotada, otra, (148, 163, 184), None)
-    etiqueta = f"Porcino: {principal['confianza']*100:.0f}% | {principal['peso_estimado_kg']} kg"
-    _dibujar_silueta(img_anotada, principal, (16, 185, 129), etiqueta)
-
-    _, buffer_jpg = cv2.imencode(".jpg", img_anotada, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-    imagen_base64 = f"data:image/jpeg;base64,{base64.b64encode(buffer_jpg).decode('utf-8')}"
-    ppc_final = float(principal.get("ppc_efectivo", pixels_per_cm_efectivo))
-    metodo_final = str(principal.get("metodo_calibracion", metodo_calibracion))
-
-    return {
+    ppc_final = float(ppc_local)
+    resultado = {
         "peso_estimado_kg": principal["peso_estimado_kg"],
         "algoritmo_peso": principal["algoritmo_peso"],
         "peso_huxley_referencia_kg": principal["peso_huxley_referencia_kg"],
-        "metodo_calibracion": metodo_final,
+        "metodo_calibracion": metodo_local,
         "angulo_vista": angulo_final,
         "pixels_per_cm_utilizado": round(ppc_final, 3),
         "aruco_detectado": aruco_detectado,
@@ -895,11 +892,59 @@ def ejecutar_inferencia_morfometrica_sync(
             "resolucion": f"{ancho_orig}x{alto_orig}",
             "pixels_per_cm": round(ppc_final, 3),
             "algoritmo_peso": principal["algoritmo_peso"],
-            "metodo_calibracion": metodo_final,
+            "metodo_calibracion": metodo_local,
             "angulo_vista": angulo_final,
             "aruco_detectado": aruco_detectado,
             "aruco_id": aruco_id,
             "ancho_toracico_cm": principal["ancho_toracico_cm"],
         },
-        "imagen_anotada_base64": imagen_base64,
     }
+    return {"resultado": resultado, "principal": principal, "otras": otras}
+
+
+def ejecutar_inferencia_morfometrica_sync(
+    model: YOLO,
+    img_bgr: np.ndarray,
+    pixels_per_cm_override: Optional[float] = None,
+    conf_threshold: float = CONF_INFERENCIA,
+    validar_bordes: bool = False,
+    xgb_model: Optional[Any] = None,
+    tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
+    angulo_vista: Optional[str] = "auto",
+    modo_movil: bool = False,
+    camara_id: Optional[str] = None,
+    marcador_requerido: bool = False,
+) -> Dict[str, Any]:
+    """Inferencia morfométrica de un fotograma con imagen anotada (`analizar_fotograma` + JPEG).
+
+    `camara_id`: cámara fija de la que proviene el fotograma (Dahua/RTSP); None para fotos
+    subidas, que nunca usan la calibración guardada (V3).
+    `marcador_requerido`: el cliente fotografió el marcador; si no se detecta se rechaza
+    (422 `marcador_no_detectado`) en vez de degradar en silencio a otra escala (V9).
+    `validar_bordes`: se acepta por compatibilidad y se ignora; el borde se valida siempre (V8).
+    """
+    img_anotada = img_bgr.copy()
+    analisis = analizar_fotograma(
+        model,
+        img_bgr,
+        pixels_per_cm_override=pixels_per_cm_override,
+        conf_threshold=conf_threshold,
+        xgb_model=xgb_model,
+        tamano_marcador_cm=tamano_marcador_cm,
+        angulo_vista=angulo_vista,
+        modo_movil=modo_movil,
+        camara_id=camara_id,
+        marcador_requerido=marcador_requerido,
+        img_anotada=img_anotada,
+    )
+    principal = analisis["principal"]
+
+    # Anotación: el sujeto en verde con su peso; otros cerdos pequeños (<30 %) en gris.
+    for otra in analisis["otras"]:
+        _dibujar_silueta(img_anotada, otra, (148, 163, 184), None)
+    etiqueta = f"Porcino: {principal['confianza']*100:.0f}% | {principal['peso_estimado_kg']} kg"
+    _dibujar_silueta(img_anotada, principal, (16, 185, 129), etiqueta)
+
+    _, buffer_jpg = cv2.imencode(".jpg", img_anotada, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    imagen_base64 = f"data:image/jpeg;base64,{base64.b64encode(buffer_jpg).decode('utf-8')}"
+    return {**analisis["resultado"], "imagen_anotada_base64": imagen_base64}

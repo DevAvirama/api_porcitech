@@ -86,6 +86,8 @@ class DahuaLiveMetrics(BaseModel):
     total_detectados: int = 0
     mensaje: Optional[str] = None
     timestamp: Optional[str] = None
+    metodo_calibracion: Optional[str] = Field(None, description="Escala usada por el HUD (V5, igual que la captura)")
+    motivo_rechazo: Optional[str] = Field(None, description="Por qué el HUD no muestra peso (mismo código que la captura)")
 
 
 class DahuaLiveStatusResponse(BaseModel):

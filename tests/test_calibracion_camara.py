@@ -19,7 +19,6 @@ import pytest
 from app.api.v1.endpoints import pesajes
 from app.core.config import settings
 from app.vision import pipeline
-from app.vision.dahua_stream import DahuaStreamManager
 from tests.fakes import bearer, nuevo_usuario, token_acceso
 
 API = "/api/v1/pesajes"
@@ -132,21 +131,8 @@ def test_guardar_calibracion_registra_camara_operador_y_origen(tmp_path, monkeyp
     assert datos["fecha_calibracion"]
 
 
-# ---------------------------------------------------------------------------
-# HUD del gestor Dahua (sin red ni hilos)
-# ---------------------------------------------------------------------------
-def test_hud_solo_usa_la_calibracion_con_su_aspecto(monkeypatch):
-    import app.vision.dahua_stream as dahua_stream
-
-    monkeypatch.setattr(dahua_stream, "cargar_calibracion_persistente", lambda: CALIB_1280)
-    gestor = DahuaStreamManager()
-    assert gestor.pixels_per_cm is None
-    assert gestor._effective_base_ppc(1920, 1080) == pytest.approx(6.6)
-    assert gestor._effective_base_ppc(704, 576) == pytest.approx(pipeline.DEFAULT_PIXELS_PER_CM_AT_1280)
-    gestor.pixels_per_cm = 7.5
-    assert gestor._effective_base_ppc(704, 576) == pytest.approx(7.5)
-    gestor.limpiar_override_escala()
-    assert gestor.pixels_per_cm is None
+# El HUD usa la misma resolución de escala que la captura desde V5: ver
+# tests/test_dahua_paridad.py (calibración con otro aspecto, override de /stream/config).
 
 
 # ---------------------------------------------------------------------------

@@ -219,7 +219,7 @@ def cargar_xgboost():
 @contextlib.contextmanager
 def _dobles(escena: Escena, detecciones) -> Iterator[None]:
     resultado = resultado_yolo_falso(detecciones, con_mascara=escena.con_mascara)
-    with mock.patch.object(pipeline, "predict_yolo_safe", lambda model, img_bgr, conf=0.45: resultado), \
+    with mock.patch.object(pipeline, "predict_yolo_safe", lambda model, img_bgr, conf=0.45, **kw: resultado), \
          mock.patch.object(pipeline, "cargar_calibracion_persistente", lambda: escena.calibracion_guardada):
         yield
 
