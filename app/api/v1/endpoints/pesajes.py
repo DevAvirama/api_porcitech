@@ -1,13 +1,11 @@
 import asyncio
 import base64
-import ipaddress
 import logging
 import os
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -16,9 +14,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.idempotency import lock_id_local
-from app.api.deps import get_current_user_optional, get_db, resolve_user_or_fallback
+from app.api.deps import (
+    get_current_user,
+    get_db,
+    get_usuario_stream,
+    require_roles,
+)
+from app.core.camaras import CamaraNoPermitida, validar_host_camara, validar_url_rtsp
 from app.core.config import settings
-from app.core.security import decode_access_token
+from app.core.ia_executor import IANoDisponible, ejecutor_captura, ejecutor_ia
+from app.core.security import STREAM_TICKET_TTL_SECONDS, create_stream_ticket
 from app.models.animal import Animal
 from app.models.corral import Corral
 from app.models.pesaje import RegistroPeso
@@ -40,6 +45,7 @@ from app.vision.pipeline import (
     DEFAULT_MARKER_SIZE_CM,
     DEFAULT_PIXELS_PER_CM_AT_1280,
     PESO_MAXIMO_FISIOLOGICO_KG,
+    ImagenDemasiadoGrande,
     cargar_calibracion_persistente,
     decodificar_bytes_imagen_sync,
     detectar_marcador_aruco,
@@ -52,6 +58,14 @@ from app.vision.dahua_stream import dahua_stream_manager
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# RBAC de mutaciones sensibles de visión (S3/A-02)
+SOLO_ADMIN = require_roles(["administrador"])
+ADMIN_O_VETERINARIO = require_roles(["administrador", "veterinario"])
+
+# Solo /stream/live: se registra sin la dependencia global de api.py porque el <img> del
+# MJPEG no envía cabeceras; se autentica con `get_usuario_stream` (ticket o Bearer). [S5]
+router_stream = APIRouter()
 
 
 # ---------------------------------------------------------------------------
@@ -158,56 +172,57 @@ def _construir_respuesta_vision(
 MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 
 
-def _validate_camera_host(host: str) -> str:
-    """Valida que el host/IP de cámara sea válido y no apunte a loopback o metadata cloud."""
-    clean = (host or "").strip()
-    if not clean or any(c.isspace() or c in "@/?" for c in clean):
+async def _leer_y_decodificar_imagen(file: UploadFile) -> Any:
+    """Lee la subida con tope de bytes y la decodifica fuera del event loop (S6/A-08).
+
+    400 vacía · 413 >15 MB o >40 MP · 422 si no es JPEG/PNG real (número mágico).
+    """
+    contenido = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
+    if not contenido:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El archivo de imagen está vacío.")
+    if len(contenido) > MAX_IMAGE_UPLOAD_BYTES:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Dirección de cámara inválida.",
-        )
-    if clean.lower() == "localhost":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No se permite conectar cámaras a direcciones loopback.",
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="La imagen supera el tamaño máximo permitido (15 MB).",
         )
     try:
-        ip_obj = ipaddress.ip_address(clean)
-        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="La IP de la cámara apunta a un rango reservado o de enlace local no permitido.",
-            )
-    except ValueError:
-        pass
-    return clean
+        return await asyncio.to_thread(decodificar_bytes_imagen_sync, contenido)
+    except ImagenDemasiadoGrande as exc:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
 
-def _validate_rtsp_url(rtsp_url: str) -> str:
-    """Valida esquema RTSP/RTSPS y previene SSRF hacia loopback/metadata."""
-    parsed = urlparse(rtsp_url)
-    if parsed.scheme.lower() not in ("rtsp", "rtsps") or not parsed.hostname:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="La URL de la cámara debe usar estrictamente el protocolo rtsp:// o rtsps:// con host válido.",
-        )
-    _validate_camera_host(parsed.hostname)
-    return rtsp_url
+async def _validar_camara(valor: str, *, es_url: bool = False) -> str:
+    """Allowlist de cámaras (S4/A-03) con resolución DNS fuera del event loop; 422 si no está."""
+    try:
+        return await asyncio.to_thread(validar_url_rtsp if es_url else validar_host_camara, valor)
+    except CamaraNoPermitida as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
 
-def _ensure_stream_access(request: Request, current_user: Optional[Usuario]) -> None:
-    """En producción exige sesión JWT válida vía Bearer o cookie de sesión (<img src>)."""
-    if settings.ENVIRONMENT.lower() != "production":
-        return
-    if current_user is not None:
-        return
-    cookie_token = request.cookies.get("token") or request.cookies.get("porcitech_token")
-    if cookie_token and decode_access_token(cookie_token):
-        return
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Autenticación requerida para acceder al flujo de cámara en producción.",
-        headers={"WWW-Authenticate": "Bearer"},
+def _con_pausa_en_vivo(func: Any, *args: Any) -> Any:
+    """Corre en el hilo de IA con la inferencia del MJPEG en pausa (S7/A-09)."""
+    with dahua_stream_manager.pausa_inferencia_en_vivo():
+        return func(*args)
+
+
+async def _inferir(func: Any, *args: Any) -> Dict[str, Any]:
+    """Inferencia en el executor dedicado con tope de 30 s: 503 + Retry-After si no hay hueco
+    o no termina; 422 si la imagen no permite estimar el peso."""
+    try:
+        return await ejecutor_ia.ejecutar(_con_pausa_en_vivo, func, *args)
+    except IANoDisponible as exc:
+        raise _http_503(exc)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+
+def _http_503(exc: IANoDisponible) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=str(exc),
+        headers={"Retry-After": str(exc.retry_after)},
     )
 
 
@@ -256,19 +271,9 @@ async def calibrar_con_aruco(
     file: UploadFile = File(..., description="Fotografía cenital con marcador ArUco visible"),
     tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM, gt=1.0, le=100.0),
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(SOLO_ADMIN),
 ) -> CalibracionArUcoResponse:
-    await resolve_user_or_fallback(db, current_user, role="operario")
-    contenido = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
-    if not contenido:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El archivo de imagen está vacío.")
-    if len(contenido) > MAX_IMAGE_UPLOAD_BYTES:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="La imagen supera los 15 MB.")
-
-    try:
-        frame = await asyncio.to_thread(decodificar_bytes_imagen_sync, contenido)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    frame = await _leer_y_decodificar_imagen(file)
 
     resultado = await asyncio.to_thread(detectar_marcador_aruco, frame, tamano_marcador_cm, None, True)
     if resultado is None:
@@ -293,6 +298,16 @@ async def calibrar_con_aruco(
     await asyncio.to_thread(
         dahua_stream_manager.update_config,
         pixels_per_cm=resultado["pixels_per_cm_base1280"],
+    )
+    # Auditoría de quién calibra (S3/A-02); V3 llevará el operador al JSON de calibración.
+    logger.warning(
+        "Calibración ArUco aplicada por usuario=%s (%s, rol=%s): %.3f px/cm, resolución=%s, marcador=%s",
+        current_user.id,
+        current_user.email,
+        current_user.rol,
+        resultado["pixels_per_cm_base1280"],
+        resolucion_str,
+        resultado["marcador_id"],
     )
 
     img_b64 = await asyncio.to_thread(_encode_jpeg_b64, frame, 88)
@@ -331,56 +346,27 @@ async def estimar_peso_vision(
     modo_movil: bool = Form(False),
     persistir: bool = Form(True),
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
-    await resolve_user_or_fallback(db, current_user, role="operario")
 
     if pixels_per_cm is not None and not (1.0 < pixels_per_cm <= 100.0):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="pixels_per_cm debe estar en (1, 100].")
 
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
-    contenido = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
-    if not contenido:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El archivo de imagen está vacío.")
-    if len(contenido) > MAX_IMAGE_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="La imagen supera el tamaño máximo permitido (15 MB).",
-        )
-
-    yolo_lock: Optional[asyncio.Lock] = getattr(request.app.state, "yolo_lock", None)
-    try:
-        img_bgr = await asyncio.to_thread(decodificar_bytes_imagen_sync, contenido)
-        if yolo_lock is not None:
-            async with yolo_lock:
-                resultado = await asyncio.to_thread(
-                    ejecutar_inferencia_morfometrica_sync,
-                    model,
-                    img_bgr,
-                    pixels_per_cm,
-                    0.45,
-                    False,
-                    xgb_model,
-                    tamano_marcador_cm,
-                    angulo_vista,
-                    modo_movil,
-                )
-        else:
-            resultado = await asyncio.to_thread(
-                ejecutar_inferencia_morfometrica_sync,
-                model,
-                img_bgr,
-                pixels_per_cm,
-                0.45,
-                False,
-                xgb_model,
-                tamano_marcador_cm,
-                angulo_vista,
-                modo_movil,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    img_bgr = await _leer_y_decodificar_imagen(file)
+    resultado = await _inferir(
+        ejecutar_inferencia_morfometrica_sync,
+        model,
+        img_bgr,
+        pixels_per_cm,
+        0.45,
+        False,
+        xgb_model,
+        tamano_marcador_cm,
+        angulo_vista,
+        modo_movil,
+    )
 
     persistencia = None
     if persistir and id_cerdo:
@@ -389,7 +375,22 @@ async def estimar_peso_vision(
     return _construir_respuesta_vision(resultado, "archivo", persistencia)
 
 
-@router.get(
+@router.post(
+    "/stream/ticket",
+    summary="Emitir ticket de un solo propósito para el MJPEG en vivo",
+    description=(
+        "Devuelve un JWT `typ=stream_ticket` de 60 s para `GET /stream/live?ticket=...`. "
+        "Pedir uno nuevo cada vez que se monta o reconecta el <img>; no sirve en otros endpoints."
+    ),
+)
+async def emitir_stream_ticket(current_user: Usuario = Depends(get_current_user)) -> Dict[str, Any]:
+    return {
+        "ticket": create_stream_ticket(str(current_user.id), current_user.password_hash),
+        "expira_en_s": STREAM_TICKET_TTL_SECONDS,
+    }
+
+
+@router_stream.get(
     "/stream/live",
     summary="Streaming de video en vivo (MJPEG) desde la cámara Dahua con IA",
     description="Transmite un flujo multipart/x-mixed-replace JPEG en vivo con HUD e inferencia morfométrica en tiempo real.",
@@ -398,10 +399,10 @@ async def live_stream_dahua(
     request: Request,
     channel: int = Query(1, ge=1, le=2, description="Canal (1=Óptico, 2=Térmico)"),
     subtype: int = Query(0, ge=0, le=1, description="Subtipo (0=Principal 1080P, 1=Substream fluido)"),
-    pixels_per_cm: Optional[float] = Query(None, gt=1.0, le=100.0, description="Factor de calibración px/cm"),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_usuario_stream),
 ):
-    _ensure_stream_access(request, current_user)
+    # Un GET de lectura no modifica la calibración global (S3/A-02): `pixels_per_cm` ya no se
+    # acepta aquí (FastAPI ignora el parámetro si un cliente viejo lo sigue enviando).
     model = getattr(request.app.state, "yolo_model", None) or getattr(request.app.state, "model", None)
     xgb_model = getattr(request.app.state, "xgb_model", None)
     if model and dahua_stream_manager.yolo_model is None:
@@ -412,7 +413,6 @@ async def live_stream_dahua(
         dahua_stream_manager.update_config,
         channel=channel,
         subtype=subtype,
-        pixels_per_cm=pixels_per_cm,
     )
 
     return StreamingResponse(
@@ -435,9 +435,8 @@ async def live_stream_dahua(
 )
 async def get_stream_status(
     request: Request,
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
-    _ensure_stream_access(request, current_user)
     model = getattr(request.app.state, "yolo_model", None) or getattr(request.app.state, "model", None)
     xgb_model = getattr(request.app.state, "xgb_model", None)
     if model and dahua_stream_manager.yolo_model is None:
@@ -454,10 +453,14 @@ async def get_stream_status(
 async def update_stream_config(
     payload: DahuaStreamConfigRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(SOLO_ADMIN),
 ):
-    await resolve_user_or_fallback(db, current_user, role="operario")
-    safe_ip = _validate_camera_host(payload.camera_ip) if payload.camera_ip else None
+    logger.warning(
+        "Configuración de stream Dahua modificada por usuario=%s (%s): canal=%s subtipo=%s ip=%s ppc=%s",
+        current_user.id, current_user.email, payload.channel, payload.subtype,
+        payload.camera_ip, payload.pixels_per_cm,
+    )
+    safe_ip = await _validar_camara(payload.camera_ip) if payload.camera_ip else None
     await asyncio.to_thread(
         dahua_stream_manager.update_config,
         ip=safe_ip,
@@ -482,9 +485,8 @@ async def capturar_peso_en_vivo(
     request: Request,
     payload: PesajeCapturaEnVivoRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
-    await resolve_user_or_fallback(db, current_user, role="operario")
 
     model = _obtener_modelo(request)
 
@@ -495,13 +497,16 @@ async def capturar_peso_en_vivo(
             subtype=payload.subtype,
         )
 
+    # capture_snapshot ya pausa la inferencia en vivo; los timeouts de FFmpeg acotan la captura.
     try:
-        resultado = await asyncio.to_thread(
+        resultado = await ejecutor_ia.ejecutar(
             dahua_stream_manager.capture_snapshot,
             model,
             payload.pixels_per_cm,
             payload.validar_bordes,
         )
+    except IANoDisponible as exc:
+        raise _http_503(exc)
     except (ConnectionError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
@@ -522,52 +527,41 @@ async def estimar_peso_camara_rtsp(
     request: Request,
     payload: PesajeCamaraRTSPRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
-    await resolve_user_or_fallback(db, current_user, role="operario")
 
-    rtsp_url = (payload.rtsp_url or getattr(settings, "DAHUA_RTSP_URL", None) or os.getenv("DAHUA_RTSP_URL") or os.getenv("V380_RTSP_URL") or "").strip()
+    # S4/A-03: solo la cámara configurada en el servidor (el cliente ya no envía rtsp_url).
+    rtsp_url = (settings.DAHUA_RTSP_URL or os.getenv("V380_RTSP_URL") or "").strip()
     if not rtsp_url:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No se indicó rtsp_url ni está configurada DAHUA_RTSP_URL.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No está configurada DAHUA_RTSP_URL en el servidor.",
         )
-    _validate_rtsp_url(rtsp_url)
+    await _validar_camara(rtsp_url, es_url=True)
 
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
     try:
-        frame_bgr = await asyncio.to_thread(capturar_fotograma_v380_sync, rtsp_url)
+        frame_bgr = await ejecutor_captura.ejecutar(
+            capturar_fotograma_v380_sync,
+            rtsp_url,
+            timeout=settings.RTSP_CAPTURA_TIMEOUT_SECONDS,
+        )
+    except IANoDisponible as exc:
+        raise _http_503(exc)
     except (ConnectionError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
 
-    yolo_lock: Optional[asyncio.Lock] = getattr(request.app.state, "yolo_lock", None)
-    try:
-        if yolo_lock is not None:
-            async with yolo_lock:
-                resultado = await asyncio.to_thread(
-                    ejecutar_inferencia_morfometrica_sync,
-                    model,
-                    frame_bgr,
-                    payload.pixels_per_cm,
-                    0.45,
-                    payload.validar_bordes,
-                    xgb_model,
-                    payload.tamano_marcador_cm,
-                )
-        else:
-            resultado = await asyncio.to_thread(
-                ejecutar_inferencia_morfometrica_sync,
-                model,
-                frame_bgr,
-                payload.pixels_per_cm,
-                0.45,
-                payload.validar_bordes,
-                xgb_model,
-                payload.tamano_marcador_cm,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    resultado = await _inferir(
+        ejecutar_inferencia_morfometrica_sync,
+        model,
+        frame_bgr,
+        payload.pixels_per_cm,
+        0.45,
+        payload.validar_bordes,
+        xgb_model,
+        payload.tamano_marcador_cm,
+    )
 
     persistencia = None
     if payload.persistir:
@@ -585,9 +579,8 @@ async def estimar_peso_camara_rtsp(
 async def delete_pesaje(
     id_registro: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(ADMIN_O_VETERINARIO),
 ) -> PesajeDeleteResponse:
-    await resolve_user_or_fallback(db, current_user, role="operario")
 
     result = await db.execute(select(RegistroPeso).where(RegistroPeso.id_registro == id_registro).limit(1))
     pesaje = result.scalars().first()
@@ -634,9 +627,8 @@ async def delete_pesaje(
 async def create_pesaje_manual(
     pesaje_in: PesajeManualCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ) -> PesajeResponse:
-    await resolve_user_or_fallback(db, current_user, role="operario")
 
     if pesaje_in.id_local:
         await lock_id_local(db, pesaje_in.id_local)
@@ -746,7 +738,7 @@ async def get_pesajes_by_animal(
     limit: Optional[int] = Query(100, ge=1, le=500, description="Número máximo de registros a retornar"),
     offset: int = Query(0, ge=0, description="Desplazamiento para paginación"),
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ) -> List[PesajeResponse]:
     animal = await db.get(Animal, animal_id)
     if not animal:
@@ -810,7 +802,7 @@ async def get_corral_gmd(
     fecha_inicio: Optional[date] = Query(None, description="Fecha inicial del período (YYYY-MM-DD)"),
     fecha_fin: Optional[date] = Query(None, description="Fecha final del período (YYYY-MM-DD)"),
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ) -> List[GMDDiariaItem]:
     start_dt = datetime.combine(fecha_inicio, time.min, tzinfo=timezone.utc) if fecha_inicio else None
     end_dt = (

@@ -26,9 +26,13 @@ class Settings(BaseSettings):
         "http://127.0.0.1:3000",
         "http://192.168.32.134:3000",
     ]
-    CORS_ORIGIN_REGEX: str = r"https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|[a-zA-Z0-9-]+(\.local)?)(:\d+)?"
+    # S8/M-14: sin regex por defecto (la anterior aceptaba cualquier nombre de una etiqueta,
+    # p. ej. http://atacante). Producción la fija a sus subdominios en docker-compose.
+    CORS_ORIGIN_REGEX: str = ""
     YOLO_WEIGHTS_PATH: str = "weights/best.pt"
     XGBOOST_WEIGHTS_PATH: str = "weights/modelo_peso_xgboost.json"
+    # O2: en Docker apunta al volumen `porcitech_calibracion` (/app/calibracion/...); si ese
+    # archivo aún no existe se lee weights/calibracion_camara.json de la imagen.
     CAMERA_CALIBRATION_PATH: str = "weights/calibracion_camara.json"
     ARUCO_MARKER_SIZE_CM: float = 10.0
 
@@ -37,11 +41,25 @@ class Settings(BaseSettings):
     # =========================================================================
     DAHUA_CAMERA_IP: str = "192.168.1.108"
     DAHUA_CAMERA_PORT: int = 554
-    DAHUA_CAMERA_USER: str = "admin"
-    DAHUA_CAMERA_PASSWORD: str = "admin123"
-    DAHUA_RTSP_URL: str = "rtsp://admin:admin123@192.168.1.108:554/cam/realmonitor?channel=1&subtype=0"
-    DAHUA_SUBSTREAM_RTSP_URL: str = "rtsp://admin:admin123@192.168.1.108:554/cam/realmonitor?channel=1&subtype=1"
-    DAHUA_THERMAL_RTSP_URL: str = "rtsp://admin:admin123@192.168.1.108:554/cam/realmonitor?channel=2&subtype=0"
+    # S8/M-12: sin credenciales por defecto; se definen en el .env del servidor.
+    DAHUA_CAMERA_USER: str = ""
+    DAHUA_CAMERA_PASSWORD: str = ""
+    DAHUA_RTSP_URL: str = ""
+    DAHUA_SUBSTREAM_RTSP_URL: str = ""
+    DAHUA_THERMAL_RTSP_URL: str = ""
+    # S4/A-03: cámaras adicionales permitidas (IPs, CIDR o nombres, separados por comas).
+    # DAHUA_CAMERA_IP y los hosts de DAHUA_*_RTSP_URL siempre están permitidos.
+    CAMARAS_PERMITIDAS: str = ""
+
+    # =========================================================================
+    # Límites de la inferencia de IA y de la captura RTSP (S7/A-09)
+    # =========================================================================
+    IA_TIMEOUT_SECONDS: float = 30.0  # tope por petición → 503 + Retry-After
+    IA_MAX_WORKERS: int = 1  # hilos del executor dedicado (YOLO se serializa igualmente)
+    IA_MAX_COLA: int = 4  # trabajos en espera; el siguiente recibe 503 al instante
+    RTSP_OPEN_TIMEOUT_MS: int = 5000  # CAP_PROP_OPEN_TIMEOUT_MSEC y `timeout` de FFmpeg
+    RTSP_READ_TIMEOUT_MS: int = 5000  # CAP_PROP_READ_TIMEOUT_MSEC
+    RTSP_CAPTURA_TIMEOUT_SECONDS: float = 15.0  # tope total de una captura RTSP puntual
 
     # Parámetros de Calibración Geométrica y Alométrica
     DEFAULT_REF_WIDTH: int = 1280
@@ -76,6 +94,14 @@ class Settings(BaseSettings):
     FRONTEND_BASE_URL: str = "http://localhost:3000"
     PASSWORD_RESET_EXPIRE_MINUTES: int = 30
 
+    # =========================================================================
+    # Límite de intentos (S8/M-13, slowapi). Formato de `limits`: "10/minute;50/hour".
+    # =========================================================================
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_STORAGE_URI: str = "memory://"
+    RATE_LIMIT_LOGIN: str = "10/minute;50/hour"
+    RATE_LIMIT_RECUPERACION: str = "5/minute;20/hour"
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def assemble_cors_origins(cls, v: Union[str, List[str]]) -> List[str]:
@@ -100,8 +126,53 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-if settings.ENVIRONMENT.lower() == "production" and settings.SECRET_KEY == _DEV_SECRET_KEY:
+# Valores que nunca deben firmar tokens en producción (S8/M-12).
+SECRET_KEYS_INSEGURAS = {
+    _DEV_SECRET_KEY,
+    "",
+    "changeme",
+    "change-me",
+    "secret",
+    "secret_key",
+    "supersecret",
+    "your-secret-key",
+    "tu_clave_secreta",
+}
+SECRET_KEY_LARGO_MINIMO = 32
+
+
+def es_produccion(cfg: "Settings" = settings) -> bool:
+    return (cfg.ENVIRONMENT or "").strip().lower() == "production"
+
+
+def problemas_configuracion_produccion(cfg: "Settings" = settings) -> List[str]:
+    """Errores que impiden arrancar en producción (lista vacía si la configuración es segura)."""
+    problemas: List[str] = []
+    clave = cfg.SECRET_KEY or ""
+    if clave.strip().lower() in SECRET_KEYS_INSEGURAS or clave == _DEV_SECRET_KEY:
+        problemas.append("SECRET_KEY usa un valor de ejemplo o vacío.")
+    elif len(clave) < SECRET_KEY_LARGO_MINIMO:
+        problemas.append(f"SECRET_KEY tiene {len(clave)} caracteres; el mínimo es {SECRET_KEY_LARGO_MINIMO}.")
+    elif len(set(clave)) < 8:
+        problemas.append("SECRET_KEY tiene muy poca variedad de caracteres.")
+    return problemas
+
+
+def validar_configuracion_produccion(cfg: "Settings" = settings) -> None:
+    """Fail-fast del arranque (lifespan): en producción, aborta si la configuración es insegura."""
+    if not es_produccion(cfg):
+        return
+    problemas = problemas_configuracion_produccion(cfg)
+    if problemas:
+        raise RuntimeError(
+            "Configuración insegura para ENVIRONMENT=production: "
+            + " ".join(problemas)
+            + " Defina SECRET_KEY con un valor aleatorio propio (p. ej. `openssl rand -hex 32`)."
+        )
+
+
+if es_produccion() and problemas_configuracion_produccion():
+    # Aviso temprano al importar; el arranque real lo detiene `validar_configuracion_produccion`.
     logging.getLogger("porcitech.config").warning(
-        "SECRET_KEY usa el valor de ejemplo del repositorio en producción. "
-        "Defina SECRET_KEY con un valor aleatorio propio (p. ej. `openssl rand -hex 32`)."
+        "Configuración insegura en producción: %s", " ".join(problemas_configuracion_produccion())
     )

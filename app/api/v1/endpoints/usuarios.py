@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db, require_roles
-from app.core.security import get_password_hash_async
+from app.core.security import get_password_hash_async, verify_password_async
 from app.models.user import Usuario
 from app.schemas.user import UserCreate, UserResponse, UserUpdate
 
@@ -159,6 +159,17 @@ async def update_usuario(
             )
         user.activo = user_update.activo
     if user_update.password:
+        # S8/M-13: cambiar la contraseña propia exige la actual (un token robado no basta para
+        # apropiarse de la cuenta). 400 y no 401 para no cerrar la sesión del cliente.
+        if user.id == current_user.id:
+            if not user_update.current_password or not await verify_password_async(
+                user_update.current_password, user.password_hash
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="La contraseña actual es incorrecta.",
+                )
+        # El nuevo hash cambia `pwd_fp`: se revocan todas las sesiones de ese usuario.
         user.password_hash = await get_password_hash_async(user_update.password)
 
     await db.commit()

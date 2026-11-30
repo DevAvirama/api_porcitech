@@ -8,7 +8,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.idempotency import lock_id_local
-from app.api.deps import get_current_user_optional, get_db, resolve_user_or_fallback
+from app.api.deps import get_current_user, get_db
 from app.models.animal import Animal
 from app.models.corral import Corral
 from app.models.inventario import InventarioItem, InventarioLote, MovimientoInventario
@@ -122,7 +122,7 @@ async def list_ejecuciones(
 async def toggle_protocol_execution(
     body: EjecucionBioseguridadCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
     """
     Registra o actualiza el toggle de cumplimiento de un protocolo de bioseguridad para el día actual.
@@ -167,7 +167,7 @@ async def toggle_protocol_execution(
         await db.refresh(existing_exec)
         return _to_bioseguridad_response(existing_exec)
 
-    operario_id = await resolve_user_or_fallback(db, current_user, role="operario")
+    operario_id = current_user.id
 
     new_exec = EjecucionBioseguridad(
         protocolo_id=body.protocolo_id,
@@ -222,7 +222,7 @@ async def list_tratamientos(
 async def create_tratamiento(
     body: SanidadTratamientoCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
     """
     Registra un evento clínico o vacunación. Si se provee medicamento_id y dosis,
@@ -265,7 +265,7 @@ async def create_tratamiento(
                 detail=f"Corral con id '{body.corral_id}' no encontrado",
             )
 
-    vet_id = await resolve_user_or_fallback(db, current_user, role="veterinario")
+    vet_id = current_user.id
     fecha_trata = body.fecha_tratamiento or datetime.now(timezone.utc)
     tratamiento_id = uuid.uuid4()
     hoy = date.today()

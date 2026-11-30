@@ -1,4 +1,4 @@
-# Operación: respaldos e inventario de tokens
+# Operación: respaldos, calibración de la cámara e inventario de tokens
 
 Scripts para la VM de producción (Linux, `docker compose -f docker-compose.prod.yml`).
 Trabajan sobre los contenedores por nombre, igual en `docker-compose.prod.yml` y en
@@ -27,7 +27,7 @@ Genera, con permisos 600 (el respaldo contiene hashes de contraseñas):
 | `porcitech_db_<UTC>.dump` | `pg_dump -Fc` hecho **dentro** del contenedor (mismas versiones de cliente y servidor), verificado con `pg_restore --list`. |
 | `….dump.sha256` | Suma de verificación. |
 | `….txt` | Imagen y versión de PostgreSQL y **TimescaleDB**, y conteo de filas de cada tabla. `restaurar_bd.sh` lo necesita. |
-| `….calibracion_camara.json` | `weights/calibracion_camara.json` de la API. Hoy vive dentro del contenedor y **se pierde al reconstruir la imagen**. |
+| `….calibracion_camara.json` | Calibración de la cámara de la API: `CAMERA_CALIBRATION_PATH` (volumen `porcitech_calibracion`, desde O2) o, si no existe, `weights/calibracion_camara.json`. |
 
 `pg_dump` muestra avisos `there are circular foreign-key constraints` sobre tablas
 internas de TimescaleDB: son esperados.
@@ -52,6 +52,37 @@ scp 'porcitech:/home/azureuser/respaldos/porcitech_db_*' ./respaldos-porcitech/
 cd respaldos-porcitech && sha256sum -c porcitech_db_<UTC>.dump.sha256
 ```
 
+## Calibración de la cámara en volumen (O2)
+
+Desde la Ola 1 la API guarda `calibracion_camara.json` en el volumen `porcitech_calibracion`,
+montado en `/app/calibracion` (`CAMERA_CALIBRATION_PATH=/app/calibracion/calibracion_camara.json`).
+No se monta nada sobre `/app/weights`: `best.pt` y el modelo XGBoost siguen viajando en la imagen.
+Si el volumen está vacío, la API lee la copia de `weights/` que trae la imagen; la primera
+calibración nueva ya se escribe en el volumen.
+
+### Migración única (antes de recrear `porcitech-api` con el compose nuevo)
+
+Hasta O2 la calibración vivía en la capa escribible del contenedor y se perdía al recrearlo.
+Con los compose ya actualizados en la VM, y **con el contenedor antiguo todavía en marcha**,
+desde la raíz del despliegue, un solo comando la copia al volumen (lo crea con las etiquetas
+de Compose):
+
+```bash
+docker cp porcitech-api:/app/weights/calibracion_camara.json - | docker compose -f docker-compose.prod.yml run --rm --no-deps -T --entrypoint tar api -xf - -C /app/calibracion
+```
+
+Comprobarlo y, después, recrear la API:
+
+```bash
+docker compose -f docker-compose.prod.yml run --rm --no-deps --entrypoint cat api /app/calibracion/calibracion_camara.json
+docker compose -f docker-compose.prod.yml up -d --build api
+docker exec porcitech-api curl -s http://127.0.0.1:8000/health   # "aruco_calibration_loaded": true
+```
+
+Si el contenedor antiguo ya no tiene el archivo, no hace falta copiar nada: la imagen trae
+`weights/calibracion_camara.json` con la misma escala que producción (6.6 px/cm base 1280,
+calibrada el 2026-11-09) y se usa hasta la próxima calibración.
+
 ## Restauración (prueba o recuperación)
 
 ```bash
@@ -74,12 +105,22 @@ docker exec porcitech-db dropdb -U postgres porcitech_restaurada_<fecha>
 
 ### Versión de TimescaleDB
 
-La imagen es `timescale/timescaledb:latest-pg16`: un `docker compose pull` puede subir la
-versión de la extensión. Un respaldo solo se restaura con una imagen que traiga su versión
-(el `.txt` la indica en `timescaledb_version`). Si el script la rechaza, levantar un
-contenedor temporal con una etiqueta fija que la incluya (por ejemplo
-`timescale/timescaledb:<version>-pg16`) y restaurar ahí. Fijar la etiqueta en los compose
-está pendiente para la Ola 1.
+Desde la Ola 1 (O1) los compose fijan la imagen que corre en producción, por etiqueta **y**
+digest:
+
+```
+timescale/timescaledb:2.32.0-pg16@sha256:2f87efeaec6fbdd3ba4a6993b921c05d069cd8e980792cb23c7c5f32a6fe68a7
+```
+
+(PostgreSQL 16.15, extensión `timescaledb` 2.32.0). Con el digest, `docker compose pull` ya no
+cambia la versión por sorpresa. Un respaldo solo se restaura con una imagen que traiga su
+versión (el `.txt` la indica en `timescaledb_version`); si el script la rechaza, levantar un
+contenedor temporal con `timescale/timescaledb:<version>-pg16` y restaurar ahí.
+
+Subir de versión es una migración planificada: respaldo → cambiar etiqueta y digest en
+`deploy/docker-compose.yml` y `docker-compose.prod.yml` → `docker compose -f docker-compose.prod.yml up -d db`
+→ `docker exec -it porcitech-db psql -X -U postgres -d porcitech_db -c "ALTER EXTENSION timescaledb UPDATE;"`
+→ comprobar con `SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';`.
 
 ### Reemplazar producción por una base restaurada (manual)
 
@@ -98,11 +139,15 @@ Solo tras restaurar con el script **y** revisar los datos:
    ALTER DATABASE porcitech_db RENAME TO porcitech_db_anterior_<fecha>;
    ALTER DATABASE porcitech_restaurada_<fecha> RENAME TO porcitech_db;
    ```
-4. Si hubo calibración en el respaldo:
-   `docker cp respaldos/porcitech_db_<UTC>.calibracion_camara.json porcitech-api:/app/weights/calibracion_camara.json`
+4. Si hubo calibración en el respaldo (va al volumen, O2):
+   `docker cp respaldos/porcitech_db_<UTC>.calibracion_camara.json porcitech-api:/app/calibracion/calibracion_camara.json`
 5. Arrancar la API: `docker compose -f docker-compose.prod.yml start api` y revisar
    `docker compose -f docker-compose.prod.yml logs -f api`.
    **Ojo:** al arrancar, `scripts/init_db.py` vuelve a ejecutar `init.sql` sobre la base.
+   Desde S0 (Ola 1) la semilla de `usuarios` usa `ON CONFLICT DO NOTHING`: no modifica
+   usuarios existentes (contraseña, nombre ni correo). Tras el primer despliegue con S0,
+   cambiar la contraseña de `admin@sigep.com` en producción y confirmar con
+   `inventario_tokens.sh` que ninguna cuenta conserva un hash de semilla.
 6. Conservar `porcitech_db_anterior_<fecha>` hasta confirmar que todo funciona; después,
    `dropdb`.
 

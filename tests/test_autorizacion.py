@@ -1,20 +1,22 @@
 """
-T2 / M-20 — Pruebas de autorización por ruta (S1, S2, S3).
+T2 / M-20 — Pruebas de autorización por ruta (S1, S2, S3, S5).
 
 Corren sin PostgreSQL ni best.pt: `get_db` se sustituye por `FakeSession` y toda
 la E/S de visión por dobles (ver `conftest.py`).
 
-Los casos que hoy fallan por un defecto conocido van en `xfail(strict=True,
-raises=AssertionError)`: un error de configuración del test (excepción distinta
-de AssertionError) se reporta como fallo, no como xfail; y cuando el defecto se
-corrija la prueba pasará (XPASS) y el modo estricto obligará a retirar la marca.
-Cada grupo tiene un control que pasa hoy con el mismo montaje.
+Nacieron en la Ola 0 con los defectos marcados como `xfail(strict=True)`; la Ola 1
+(S1–S3) los corrigió y retiró todas las marcas: cualquier regresión falla en CI.
+Cada grupo tiene un control positivo con el mismo montaje.
 """
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 
+import jwt
 import pytest
 
+from app.core.config import settings
+from app.core.security import ALGORITHM
 from main import app
 from tests.fakes import (
     bearer,
@@ -29,14 +31,6 @@ from tests.fakes import (
 API = "/api/v1"
 
 
-def _xfail(defecto: str, reason: str):
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"{defecto}: {reason}")
-
-
-XFAIL_S1 = _xfail("S1/C-01", "la ruta no exige Depends(get_current_user); se corrige en S1 (Ola 1)")
-XFAIL_S2 = _xfail("S2/A-01", "el token de reset se acepta como token de acceso; se corrige en S2 (Ola 1)")
-XFAIL_S3 = _xfail("S3/A-02", "falta RBAC o existe fallback anónimo; se corrige en S3 (Ola 1)")
-XFAIL_QR = _xfail("S1/C-01", "/animales/qr devuelve la ficha completa sin token; se corrige en S1 (Ola 1)")
 
 
 # ---------------------------------------------------------------------------
@@ -54,55 +48,6 @@ ALLOWLIST_PUBLICA = {
     ("GET", f"{API}/animales/qr/{{codigo_qr}}"),
 }
 
-# Rutas que hoy responden sin token (sondeo del 2026-11-29 en ENVIRONMENT=development).
-# Cada una es un xfail estricto: al protegerla, hay que quitarla de esta lista.
-BRECHAS_S1_CONOCIDAS = {
-    ("DELETE", f"{API}/pesajes/{{id_registro}}"),
-    ("GET", f"{API}/alimentacion/conversion-alimenticia"),
-    ("GET", f"{API}/alimentacion/planes"),
-    ("GET", f"{API}/alimentacion/raciones"),
-    ("GET", f"{API}/animales"),
-    ("GET", f"{API}/animales/{{id}}"),
-    ("GET", f"{API}/corrales"),
-    ("GET", f"{API}/corrales/auditoria-vacios"),
-    ("GET", f"{API}/corrales/{{id}}"),
-    ("GET", f"{API}/dashboard/alerts"),
-    ("GET", f"{API}/dashboard/kpis"),
-    ("GET", f"{API}/dashboard/recent-activity"),
-    ("GET", f"{API}/inventario/categorias"),
-    ("GET", f"{API}/inventario/items"),
-    ("GET", f"{API}/inventario/items/{{id}}"),
-    ("GET", f"{API}/inventario/lotes/alertas-vencimiento"),
-    ("GET", f"{API}/inventario/movimientos"),
-    ("GET", f"{API}/pesajes/animal/{{animal_id}}"),
-    ("GET", f"{API}/pesajes/calibracion"),
-    ("GET", f"{API}/pesajes/corral/{{corral_id}}/gmd"),
-    ("GET", f"{API}/pesajes/stream/live"),
-    ("GET", f"{API}/pesajes/stream/status"),
-    ("GET", f"{API}/reproduccion/destetes"),
-    ("GET", f"{API}/reproduccion/partos"),
-    ("GET", f"{API}/reproduccion/servicios"),
-    ("GET", f"{API}/sanidad/alertas-retiro"),
-    ("GET", f"{API}/sanidad/bioseguridad/ejecuciones"),
-    ("GET", f"{API}/sanidad/bioseguridad/protocolos"),
-    ("GET", f"{API}/sanidad/tratamientos"),
-    ("POST", f"{API}/alimentacion/raciones"),
-    ("POST", f"{API}/inventario/items"),
-    ("POST", f"{API}/inventario/movimientos"),
-    ("POST", f"{API}/pesajes/calibrar-aruco"),
-    ("POST", f"{API}/pesajes/camara-rtsp"),
-    ("POST", f"{API}/pesajes/capturar-en-vivo"),
-    ("POST", f"{API}/pesajes/manual"),
-    ("POST", f"{API}/pesajes/stream/config"),
-    ("POST", f"{API}/pesajes/vision"),
-    ("POST", f"{API}/reproduccion/destetes"),
-    ("POST", f"{API}/reproduccion/partos"),
-    ("POST", f"{API}/reproduccion/servicios"),
-    ("POST", f"{API}/sanidad/bioseguridad/ejecuciones"),
-    ("POST", f"{API}/sanidad/tratamientos"),
-    ("PUT", f"{API}/reproduccion/servicios/{{id}}"),
-}
-
 # FastAPI ≥0.14x guarda los routers incluidos como `_IncludedRouter`, así que
 # `app.routes` no los aplana: el inventario sale del esquema OpenAPI.
 RUTAS = pares_metodo_ruta(app.openapi())
@@ -116,15 +61,12 @@ def _casos_barrido():
     for metodo, ruta in RUTAS:
         if (metodo, ruta) in ALLOWLIST_PUBLICA:
             continue
-        marcas = [XFAIL_S1] if (metodo, ruta) in BRECHAS_S1_CONOCIDAS else []
-        yield pytest.param(metodo, ruta, marks=marcas, id=f"{metodo} {ruta}")
+        yield pytest.param(metodo, ruta, id=f"{metodo} {ruta}")
 
 
-def test_listas_s1_referencian_rutas_existentes():
+def test_allowlist_s1_referencia_rutas_existentes():
     existentes = set(RUTAS)
     assert not (ALLOWLIST_PUBLICA - existentes), f"Allowlist obsoleta: {ALLOWLIST_PUBLICA - existentes}"
-    assert not (BRECHAS_S1_CONOCIDAS - existentes), f"Brechas obsoletas: {BRECHAS_S1_CONOCIDAS - existentes}"
-    assert not (ALLOWLIST_PUBLICA & BRECHAS_S1_CONOCIDAS)
 
 
 @pytest.mark.parametrize("metodo,ruta", list(_casos_barrido()))
@@ -141,7 +83,10 @@ def test_s1_ruta_exige_autenticacion(client, db, entorno, metodo, ruta):
 # S1 · /animales/qr/{codigo}: pública con ficha reducida
 # ---------------------------------------------------------------------------
 CAMPOS_QR_VISIBLES = {"codigo_qr", "codigo_arete", "raza", "sexo", "fecha_nacimiento", "estado"}
-CAMPOS_QR_OCULTOS = {"id", "corral_codigo", "peso_actual_kg", "id_padre", "id_madre", "foto_url", "created_at"}
+CAMPOS_QR_OCULTOS = {
+    "id", "corral_codigo", "peso_actual_kg", "id_padre", "id_madre", "foto_url", "created_at",
+    "nombre_alias", "corral_id",
+}
 
 
 @pytest.fixture
@@ -161,7 +106,6 @@ def test_qr_publico_responde_sin_token(client, animal_qr):
     assert cuerpo["raza"] == animal_qr.raza
 
 
-@XFAIL_QR
 def test_qr_anonimo_devuelve_solo_ficha_reducida(client, animal_qr):
     resp = client.get(f"{API}/animales/qr/{animal_qr.codigo_qr}")
     assert resp.status_code == 200, resp.text
@@ -195,7 +139,6 @@ def test_s2_control_token_de_acceso_autentica(client, admin):
     assert resp.json()["email"] == admin.email
 
 
-@XFAIL_S2
 def test_s2_token_reset_rechazado_en_get_current_user(client, admin):
     resp = client.get(f"{API}/auth/me", headers=bearer(token_reset(admin)))
     assert resp.status_code == 401, f"/auth/me aceptó un token de reset ({resp.status_code})"
@@ -206,12 +149,41 @@ def test_s2_control_sin_token_en_produccion_es_401(client):
     assert resp.status_code == 401, resp.text
 
 
-@XFAIL_S2
 def test_s2_token_reset_rechazado_en_get_current_user_optional(client, admin):
     resp = client.delete(f"{API}/pesajes/{uuid.uuid4()}", headers=bearer(token_reset(admin)))
     assert resp.status_code == 401, (
         f"DELETE /pesajes aceptó un token de reset como identidad ({resp.status_code})"
     )
+
+
+def test_s2_token_de_sesion_heredado_sin_typ_rechazado(client, admin):
+    """Tokens emitidos antes de S2 (sin `typ`) dejan de valer: todos vuelven a iniciar sesión."""
+    ahora = datetime.now(timezone.utc)
+    heredado = jwt.encode(
+        {"sub": str(admin.id), "email": admin.email, "rol": admin.rol, "iat": ahora,
+         "exp": ahora + timedelta(minutes=30)},
+        settings.SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    resp = client.get(f"{API}/auth/me", headers=bearer(heredado))
+    assert resp.status_code == 401, resp.text
+
+
+def test_s2_token_de_sesion_no_sirve_para_reset_password(client, admin):
+    resp = client.post(
+        f"{API}/auth/reset-password", json={"token": token_acceso(admin), "new_password": "OtraClave123"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert admin.password_hash == "$2b$12$hash.de.prueba.no.valido"
+
+
+def test_s2_control_token_reset_sigue_restableciendo(client, db, admin):
+    hash_anterior = admin.password_hash
+    resp = client.post(
+        f"{API}/auth/reset-password", json={"token": token_reset(admin), "new_password": "OtraClave123"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert admin.password_hash != hash_anterior and db.commits == 1
 
 
 # ---------------------------------------------------------------------------
@@ -248,7 +220,6 @@ def test_s3_control_administrador_no_recibe_403(client, admin, accion):
     assert resp.status_code not in (401, 403), f"{accion}: {resp.status_code} {resp.text}"
 
 
-@XFAIL_S3
 @pytest.mark.parametrize("accion", MUTACIONES_RESTRINGIDAS)
 def test_s3_operario_recibe_403(client, db, accion):
     operario = nuevo_usuario("operario")
@@ -257,13 +228,36 @@ def test_s3_operario_recibe_403(client, db, accion):
     assert resp.status_code == 403, f"El operario ejecutó {accion} ({resp.status_code})"
 
 
+@pytest.mark.parametrize(("accion", "esperado_403"), [
+    ("calibrar-aruco", True),
+    ("stream/config", True),
+    ("delete-pesaje", False),
+])
+def test_s3_veterinario_solo_puede_borrar_pesajes(client, db, accion, esperado_403):
+    veterinario = nuevo_usuario("veterinario")
+    db.sembrar(veterinario)
+    resp = _peticion(client, accion, headers=bearer(token_acceso(veterinario)))
+    if esperado_403:
+        assert resp.status_code == 403, f"El veterinario ejecutó {accion} ({resp.status_code})"
+    else:
+        assert resp.status_code not in (401, 403), f"{accion}: {resp.status_code} {resp.text}"
+
+
+def test_s3_no_queda_fallback_anonimo_en_deps():
+    import app.api.deps as deps
+
+    assert not hasattr(deps, "resolve_user_or_fallback")
+
+
 ACCIONES_ANONIMAS = MUTACIONES_RESTRINGIDAS + ["vision", "manual", "capturar-en-vivo", "camara-rtsp"]
 
 
 def _casos_anonimos():
     for accion in ACCIONES_ANONIMAS:
         yield pytest.param("production", accion, id=f"production-{accion}")
-        yield pytest.param("development", accion, marks=[XFAIL_S3], id=f"development-{accion}")
+        # Desde S1 el router corta con 401 antes de llegar al fallback anónimo de deps.py
+        # (que S3 elimina del código).
+        yield pytest.param("development", accion, id=f"development-{accion}")
 
 
 @pytest.mark.parametrize("env,accion", list(_casos_anonimos()))
@@ -281,9 +275,63 @@ def test_s3_control_stream_live_responde_con_token(client, admin):
     assert resp.headers["content-type"].startswith("multipart/x-mixed-replace")
 
 
-@XFAIL_S3
 def test_s3_stream_live_no_modifica_pixels_per_cm(client, dahua, admin):
     resp = client.get(f"{API}/pesajes/stream/live?pixels_per_cm=42", headers=bearer(token_acceso(admin)))
     assert resp.status_code == 200, resp.text
     cambios = [c for c in dahua.llamadas_update_config if c.get("pixels_per_cm") is not None]
     assert not cambios, f"Un GET de /stream/live cambió la calibración global: {cambios}"
+
+
+# ---------------------------------------------------------------------------
+# S5 · Ticket de stream (typ=stream_ticket, 60 s) para el <img> del MJPEG
+# ---------------------------------------------------------------------------
+def _ticket(client, usuario) -> str:
+    resp = client.post(f"{API}/pesajes/stream/ticket", headers=bearer(token_acceso(usuario)))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["expira_en_s"] == 60
+    return resp.json()["ticket"]
+
+
+def test_s5_ticket_exige_sesion(client):
+    assert client.post(f"{API}/pesajes/stream/ticket").status_code == 401
+
+
+def test_s5_stream_live_abre_con_ticket_sin_cabecera(client, dahua, admin):
+    resp = client.get(f"{API}/pesajes/stream/live", params={"ticket": _ticket(client, admin)})
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("multipart/x-mixed-replace")
+
+
+@pytest.mark.parametrize(
+    "metodo,ruta",
+    [("GET", "/auth/me"), ("GET", "/pesajes/stream/status"), ("GET", "/animales"), ("DELETE", "/pesajes/{id}")],
+)
+def test_s5_ticket_rechazado_en_otros_endpoints(client, db, admin, metodo, ruta):
+    ticket = _ticket(client, admin)
+    resp = client.request(metodo, _url(f"{API}{ruta}"), headers=bearer(ticket))
+    assert resp.status_code == 401, f"{metodo} {ruta} aceptó un ticket de stream ({resp.status_code})"
+
+
+def test_s5_ticket_vencido_rechazado(client, dahua, admin):
+    pasado = datetime.now(timezone.utc) - timedelta(seconds=120)
+    vencido = jwt.encode(
+        {"sub": str(admin.id), "typ": "stream_ticket", "iat": pasado, "exp": pasado + timedelta(seconds=60)},
+        settings.SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    resp = client.get(f"{API}/pesajes/stream/live", params={"ticket": vencido})
+    assert resp.status_code == 401, resp.text
+
+
+def test_s5_token_de_sesion_no_sirve_como_ticket(client, dahua, admin):
+    resp = client.get(f"{API}/pesajes/stream/live", params={"ticket": token_acceso(admin)})
+    assert resp.status_code == 401, resp.text
+
+
+def test_s5_cookie_de_sesion_ya_no_abre_el_stream(client, dahua, admin):
+    client.cookies.set("token", token_acceso(admin))
+    try:
+        resp = client.get(f"{API}/pesajes/stream/live")
+    finally:
+        client.cookies.clear()
+    assert resp.status_code == 401, resp.text

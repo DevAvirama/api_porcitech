@@ -5,13 +5,14 @@ import logging
 import os
 import tempfile
 import threading
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 from ultralytics import YOLO
 
 from app.core.config import settings
@@ -30,6 +31,18 @@ MIN_AREA_PIXELES = 3000.0
 PESO_MAXIMO_FISIOLOGICO_KG = 500.0
 DEFAULT_MARKER_SIZE_CM = settings.ARUCO_MARKER_SIZE_CM
 
+# Límites de imagen (S6/A-08). Se comprueban con la cabecera, antes de decodificar.
+MAX_IMAGE_PIXELS = 40_000_000  # 40 MP (una foto de móvil de 12 MP ocupa 4032x3024)
+MAX_LADO_INFERENCIA_PX = 2048  # lado mayor con que se entrega la imagen a YOLO
+# Pillow solo avisa entre 1x y 2x de este valor (y falla por encima); la decodificación
+# convierte el aviso en error, así que nunca se descomprime una imagen de más de 40 MP.
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+_FIRMAS_IMAGEN = (
+    (b"\xff\xd8\xff", "JPEG"),
+    (b"\x89PNG\r\n\x1a\n", "PNG"),
+)
+
 # DICT_4X4_100 incluye los IDs 0..49 de DICT_4X4_50 y cumple HU20/HU21
 ARUCO_DICTIONARIES = [
     ("DICT_4X4_100", cv2.aruco.DICT_4X4_100),
@@ -38,27 +51,62 @@ ARUCO_DICTIONARIES = [
 ]
 
 
-def _resolve_calibration_path() -> Path:
-    cfg_path = settings.CAMERA_CALIBRATION_PATH
-    if os.path.isabs(cfg_path):
-        return Path(cfg_path)
+# O2: en producción CAMERA_CALIBRATION_PATH apunta a un volumen propio
+# (/app/calibracion/calibracion_camara.json) para que la calibración sobreviva a recrear el
+# contenedor sin montar nada sobre weights/ (best.pt y el modelo XGBoost viajan en la imagen).
+# Si el volumen aún está vacío, se lee la copia de la imagen; las escrituras van siempre a
+# la ruta configurada.
+RUTA_CALIBRACION_RESPALDO = "weights/calibracion_camara.json"
+
+
+def _ruta_absoluta(ruta: str) -> Path:
+    if os.path.isabs(ruta):
+        return Path(ruta)
     backend_root = Path(__file__).resolve().parent.parent.parent
-    return backend_root / cfg_path
+    return backend_root / ruta
+
+
+def _resolve_calibration_path() -> Path:
+    """Ruta de la calibración vigente: donde se escribe y lo primero que se lee."""
+    return _ruta_absoluta(settings.CAMERA_CALIBRATION_PATH or RUTA_CALIBRACION_RESPALDO)
+
+
+def rutas_lectura_calibracion() -> List[Path]:
+    """Orden de lectura: la ruta configurada y, si es otra, la copia de `weights/` de la imagen."""
+    rutas = [_resolve_calibration_path()]
+    respaldo = _ruta_absoluta(RUTA_CALIBRACION_RESPALDO)
+    if respaldo not in rutas:
+        rutas.append(respaldo)
+    return rutas
+
+
+def _leer_calibracion(calib_path: Path) -> Optional[Dict[str, Any]]:
+    if not calib_path.exists():
+        return None
+    try:
+        with open(calib_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        ppc = float(data.get("pixels_per_cm_base1280", 0) or 0)
+        if isinstance(data, dict) and ppc > 0:
+            return data
+    except Exception as exc:
+        logger.warning("No se pudo leer calibración persistente %s: %s", calib_path, exc)
+    return None
 
 
 def cargar_calibracion_persistente() -> Optional[Dict[str, Any]]:
-    """Carga los parámetros persistidos de calibración métrica ArUco desde disco."""
-    calib_path = _resolve_calibration_path()
+    """Carga la calibración métrica ArUco (ruta configurada; si falta, la copia de la imagen)."""
     with _CALIBRATION_LOCK:
-        if calib_path.exists():
-            try:
-                with open(calib_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                ppc = float(data.get("pixels_per_cm_base1280", 0) or 0)
-                if isinstance(data, dict) and ppc > 0:
-                    return data
-            except Exception as exc:
-                logger.warning("No se pudo leer calibración persistente %s: %s", calib_path, exc)
+        for indice, calib_path in enumerate(rutas_lectura_calibracion()):
+            data = _leer_calibracion(calib_path)
+            if data is not None:
+                if indice > 0:
+                    logger.info(
+                        "Calibración leída del respaldo de la imagen %s (aún no hay archivo en %s).",
+                        calib_path,
+                        _resolve_calibration_path(),
+                    )
+                return data
     return None
 
 
@@ -69,7 +117,7 @@ def guardar_calibracion_persistente(
     resolucion: str,
     diccionario: str = "DICT_4X4_100",
 ) -> Dict[str, Any]:
-    """Persiste atómicamente la calibración métrica ArUco en weights/calibracion_camara.json."""
+    """Persiste atómicamente la calibración métrica ArUco en CAMERA_CALIBRATION_PATH (volumen en producción)."""
     calib_path = _resolve_calibration_path()
     calib_path.parent.mkdir(parents=True, exist_ok=True)
     datos = {
@@ -140,25 +188,69 @@ def predict_yolo_safe(
         return model.predict(**kwargs)
 
 
-def decodificar_bytes_imagen_sync(file_bytes: bytes) -> np.ndarray:
-    """Decodifica bytes JPEG/PNG aplicando rotación EXIF móvil antes de pasar a OpenCV."""
-    try:
-        with Image.open(io.BytesIO(file_bytes)) as pil_img:
-            pil_corregida = ImageOps.exif_transpose(pil_img)
-            if pil_corregida.mode != "RGB":
-                pil_corregida = pil_corregida.convert("RGB")
-            rgb_arr = np.asarray(pil_corregida, dtype=np.uint8)
-            img_bgr = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
-            if img_bgr is not None and img_bgr.size > 0:
-                return img_bgr
-    except Exception:
-        pass
+class ImagenNoValida(ValueError):
+    """El contenido no es un JPEG/PNG decodificable (la API responde 422)."""
 
-    arr = np.frombuffer(file_bytes, dtype=np.uint8)
-    img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img_bgr is None or img_bgr.size == 0:
-        raise ValueError("El archivo enviado no es una imagen válida.")
-    return img_bgr
+
+class ImagenDemasiadoGrande(ImagenNoValida):
+    """La imagen declara más de MAX_IMAGE_PIXELS píxeles (la API responde 413)."""
+
+
+def detectar_formato_imagen(file_bytes: bytes) -> str:
+    """Devuelve "JPEG" o "PNG" según el número mágico; no confía en el content-type del cliente."""
+    for firma, formato in _FIRMAS_IMAGEN:
+        if file_bytes.startswith(firma):
+            return formato
+    raise ImagenNoValida("El archivo enviado no es una imagen JPEG o PNG válida.")
+
+
+def decodificar_bytes_imagen_sync(
+    file_bytes: bytes,
+    max_lado: int = MAX_LADO_INFERENCIA_PX,
+) -> np.ndarray:
+    """
+    Decodifica un JPEG/PNG a BGR con rotación EXIF y lado mayor <= `max_lado` (S6/A-08).
+
+    Las dimensiones se leen de la cabecera y se rechazan (>40 MP) antes de descomprimir.
+    El pipeline normaliza la escala por el lado mayor de la imagen, así que reducirla no
+    cambia las medidas en cm (solo su resolución).
+    """
+    formato = detectar_formato_imagen(file_bytes)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(file_bytes), formats=[formato]) as pil_img:
+                ancho, alto = pil_img.size
+                if ancho <= 0 or alto <= 0:
+                    raise ImagenNoValida("La imagen enviada no tiene dimensiones válidas.")
+                if ancho * alto > MAX_IMAGE_PIXELS:
+                    raise ImagenDemasiadoGrande(
+                        f"La imagen tiene {ancho}x{alto} píxeles; el máximo es "
+                        f"{MAX_IMAGE_PIXELS // 1_000_000} MP."
+                    )
+                if formato == "JPEG":
+                    # El decodificador JPEG puede reducir 1/2, 1/4 u 1/8 al descomprimir: menos RAM.
+                    escala = max_lado / float(max(ancho, alto))
+                    if escala < 1.0:
+                        pil_img.draft("RGB", (int(ancho * escala), int(alto * escala)))
+                pil_corregida = ImageOps.exif_transpose(pil_img)
+                if pil_corregida.mode != "RGB":
+                    pil_corregida = pil_corregida.convert("RGB")
+                if max(pil_corregida.size) > max_lado:
+                    pil_corregida.thumbnail((max_lado, max_lado), Image.Resampling.LANCZOS)
+                rgb_arr = np.asarray(pil_corregida, dtype=np.uint8)
+    except ImagenNoValida:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ImagenDemasiadoGrande(
+            f"La imagen supera el máximo de {MAX_IMAGE_PIXELS // 1_000_000} MP."
+        ) from exc
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, EOFError) as exc:
+        raise ImagenNoValida("El archivo enviado no es una imagen JPEG o PNG válida.") from exc
+
+    if rgb_arr.ndim != 3 or rgb_arr.shape[2] != 3 or rgb_arr.size == 0:
+        raise ImagenNoValida("El archivo enviado no es una imagen JPEG o PNG válida.")
+    return cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
 
 
 def detectar_marcador_aruco(

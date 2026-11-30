@@ -1,9 +1,15 @@
-# Restricciones de versiones para CI y desarrollo (Python 3.11, Linux x86_64).
-# NO las usa el Dockerfile de producción (pendiente Ola 1: alinear con el pip freeze
-# del contenedor desplegado). Uso:
+# Restricciones de versiones (Python 3.11, Linux x86_64) para el Dockerfile, CI y desarrollo.
+# O3 (Ola 1): alineadas con el `pip freeze` de porcitech-api en producción (2026-11-29,
+# Python 3.11.18), más slowapi/limits/deprecated/wrapt (S8) y las dependencias de pytest.
+# Excepciones: el freeze recibido traía versiones inexistentes en PyPI para cycler (1.3.3),
+# email-validator (2.9.2), h11 (1.0.9) y kiwisolver (1.3.3) —probable error de copia—; se
+# conservan las anteriores. Confirmar en la VM con
+#   docker exec porcitech-api pip freeze | grep -iE '^(cycler|email.validator|h11|kiwisolver)=='
+# Uso (igual que el Dockerfile y .github/workflows/pytest.yml):
+#   pip install -c constraints.txt torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
 #   pip install -r requirements-dev.txt -c constraints.txt
-# Regenerar:
-#   uv pip compile requirements-dev.txt --python-version 3.11 \
+# Regenerar a partir de un freeze nuevo (pins.txt = freeze sin el sufijo +cpu):
+#   uv pip compile requirements-dev.txt -c pins.txt --python-version 3.11 \
 #     --python-platform x86_64-manylinux_2_28 --no-header --annotation-style line \
 #     -o constraints.txt   # y volver a anteponer este encabezado
 # torch/torchvision se instalan desde el índice CPU (versión local +cpu); los paquetes
@@ -13,31 +19,33 @@ annotated-types==0.8.0    # via pydantic
 anyio==4.16.0             # via fastapi, httpx, starlette, watchfiles
 asyncpg==0.32.0           # via -r requirements.txt
 bcrypt==4.0.1             # via passlib, -r requirements.txt
-certifi==2026.11.20       # via httpcore, httpx, requests
-charset-normalizer==3.5.3  # via reportlab, requests
+certifi==2026.10.23       # via httpcore, httpx, requests
+charset-normalizer==3.5.2 # via reportlab, requests
 click==8.5.1              # via uvicorn
 contourpy==1.3.3          # via matplotlib
 cuda-bindings==13.5.0     # via torch
 cuda-pathfinder==1.9.1    # via cuda-bindings
 cuda-toolkit==13.2.2      # via torch
-cycler==0.12.1            # via matplotlib
+cycler==0.12.1            # via matplotlib; versión sin confirmar en la VM (ver encabezado)
+deprecated==1.3.1         # via limits; S8, aún no desplegado
 dnspython==2.9.2          # via email-validator
-email-validator==2.4.0    # via -r requirements.txt
+email-validator==2.4.0    # via -r requirements.txt; versión sin confirmar en la VM (ver encabezado)
 et-xmlfile==2.0.0         # via openpyxl
 fastapi==0.165.0          # via -r requirements.txt
-filelock==4.3.2           # via torch
-fonttools==4.69.1         # via matplotlib
+filelock==4.2.4           # via torch
+fonttools==4.68.0         # via matplotlib
 fsspec==2026.9.0          # via torch
 greenlet==3.5.6           # via sqlalchemy
-h11==0.16.0               # via httpcore, uvicorn
+h11==0.16.0               # via httpcore, uvicorn; versión sin confirmar en la VM (ver encabezado)
 httpcore==1.0.9           # via httpx
 httptools==0.9.0          # via uvicorn
-httpx==0.29.0             # via ultralytics-platform, -r requirements-dev.txt
+httpx==0.28.1             # via ultralytics-platform, -r requirements-dev.txt
 idna==3.20                # via anyio, email-validator, httpx, requests
 iniconfig==2.3.1          # via pytest
 jinja2==3.1.6             # via torch
-kiwisolver==1.5.1         # via matplotlib
-markupsafe==3.0.4         # via jinja2
+kiwisolver==1.5.1         # via matplotlib; versión sin confirmar en la VM (ver encabezado)
+limits==5.8.0             # via slowapi; S8, aún no desplegado
+markupsafe==3.0.3         # via jinja2
 matplotlib==3.11.2        # via ultralytics
 mpmath==1.3.0             # via sympy
 networkx==3.6.1           # via torch
@@ -56,23 +64,23 @@ nvidia-cusparselt-cu13==0.8.1  # via torch
 nvidia-ml-py==13.615.71   # via ultralytics
 nvidia-nccl-cu12==2.32.6  # via xgboost
 nvidia-nccl-cu13==2.30.7  # via torch
-nvidia-nvjitlink==13.5.37  # via cuda-toolkit, nvidia-cufft, nvidia-cusolver, nvidia-cusparse
+nvidia-nvjitlink==13.5.37 # via cuda-toolkit, nvidia-cufft, nvidia-cusolver, nvidia-cusparse
 nvidia-nvshmem-cu13==3.7.2  # via torch
 nvidia-nvtx==13.2.86      # via cuda-toolkit
 opencv-python==5.1.0.95   # via ultralytics
 opencv-python-headless==5.1.0.95  # via -r requirements.txt
 openpyxl==3.1.5           # via -r requirements.txt
-opentelemetry-api==1.45.2  # via fastapi
-packaging==26.4           # via matplotlib, pytest
-passlib==1.9.5            # via -r requirements.txt
+opentelemetry-api==1.45.2 # via fastapi
+packaging==26.3           # via limits, matplotlib, pytest
+passlib==1.7.4            # via -r requirements.txt
 pillow==13.0.0            # via matplotlib, reportlab, torchvision, ultralytics
 pluggy==1.7.0             # via pytest
-polars==2.2.0             # via ultralytics
-polars-runtime-32==2.2.0  # via polars
+polars==2.1.0             # via ultralytics
+polars-runtime-32==2.1.0  # via polars
 psutil==7.2.2             # via ultralytics
 pydantic==2.14.4          # via fastapi, pydantic-settings, -r requirements.txt
 pydantic-core==2.50.5     # via pydantic
-pydantic-settings==2.16.3  # via -r requirements.txt
+pydantic-settings==2.16.3 # via -r requirements.txt
 pygments==2.21.0          # via pytest
 pyjwt==2.15.1             # via -r requirements.txt
 pyparsing==3.3.3          # via matplotlib
@@ -80,26 +88,28 @@ pytest==9.2.0             # via -r requirements-dev.txt
 python-dateutil==4.0.0    # via matplotlib
 python-dotenv==1.2.4      # via pydantic-settings, uvicorn, -r requirements.txt
 python-multipart==0.0.34  # via -r requirements.txt
-pyyaml==6.0.4             # via uvicorn
-reportlab==5.1.2          # via -r requirements.txt
+pyyaml==6.0.3             # via uvicorn
+reportlab==5.1.0          # via -r requirements.txt
 requests==2.34.2          # via ultralytics
 scipy==1.17.1             # via xgboost
 setuptools==84.2.1        # via torch
+slowapi==0.1.10           # via -r requirements.txt; S8, aún no desplegado
 sqlalchemy==2.1.9         # via -r requirements.txt
 starlette==1.10.0         # via fastapi
 sympy==1.14.0             # via torch
 torch==2.15.0             # via torchvision, ultralytics, ultralytics-thop
 torchvision==0.29.2       # via ultralytics
 triton==3.9.0             # via torch
-typing-extensions==4.16.0  # via anyio, fastapi, opentelemetry-api, pydantic, pydantic-core, pydantic-settings, sqlalchemy, starlette, torch, typing-inspection
+typing-extensions==4.16.0 # via anyio, fastapi, limits, opentelemetry-api, pydantic, pydantic-core, pydantic-settings, sqlalchemy, starlette, torch, typing-inspection
 typing-inspection==0.4.5  # via fastapi, pydantic, pydantic-settings
 tzdata==2026.6            # via python-dateutil
-ultralytics==8.4.222      # via -r requirements.txt
-ultralytics-platform==0.1.122  # via ultralytics
+ultralytics==8.4.215      # via -r requirements.txt
+ultralytics-platform==0.1.117  # via ultralytics
 ultralytics-thop==2.2.5   # via ultralytics
 urllib3==2.8.0            # via requests
-uvicorn==0.55.0           # via -r requirements.txt
+uvicorn==0.54.0           # via -r requirements.txt
 uvloop==0.23.0            # via uvicorn
 watchfiles==1.3.0         # via uvicorn
 websockets==17.4          # via uvicorn
+wrapt==2.5.2              # via deprecated; S8, aún no desplegado
 xgboost==3.2.0            # via -r requirements.txt

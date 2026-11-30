@@ -95,3 +95,13 @@ def client(db, dahua, entorno):
         app.dependency_overrides.pop(get_db, None)
         for k, v in estado_previo.items():
             setattr(app.state, k, v)
+
+
+@pytest.fixture(autouse=True)
+def _reiniciar_limite_de_intentos():
+    """slowapi guarda los contadores en memoria del proceso: cada prueba empieza de cero."""
+    from app.core.rate_limit import limiter
+
+    limiter.reset()
+    yield
+    limiter.reset()

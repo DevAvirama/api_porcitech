@@ -7,6 +7,7 @@ parámetros ligados (str/UUID) contra las columnas de cada objeto. No interpreta
 SQL: basta para identidad (email, id_local, código QR) y devuelve vacío en el
 resto, lo que permite medir si un endpoint llega a tocar la BD.
 """
+import contextlib
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -14,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 
 from sqlalchemy import inspect as sa_inspect
 
-from app.core.security import create_access_token, create_password_reset_token
+from app.core.security import create_password_reset_token, create_session_token
 from app.models.animal import Animal
 from app.models.corral import Corral
 from app.models.user import Usuario
@@ -180,16 +181,8 @@ def nuevo_animal(corral: Optional[Corral] = None) -> Animal:
 
 # -- tokens ----------------------------------------------------------------
 def token_acceso(usuario: Usuario) -> str:
-    """Mismo payload que emite `/auth/login`."""
-    return create_access_token(
-        data={
-            "sub": str(usuario.id),
-            "email": usuario.email,
-            "rol": usuario.rol,
-            "nombre": usuario.nombre,
-            "apellido": usuario.apellido,
-        }
-    )
+    """Mismo token que emite `/auth/login` (incluye `pwd_fp`)."""
+    return create_session_token(usuario)
 
 
 def token_reset(usuario: Usuario) -> str:
@@ -222,9 +215,15 @@ class FakeDahuaManager:
     def __init__(self):
         self.yolo_model = object()
         self.llamadas_update_config: List[Dict[str, Any]] = []
+        self.pausas = 0
 
     def set_model(self, *args: Any, **kwargs: Any) -> None:
         pass
+
+    @contextlib.contextmanager
+    def pausa_inferencia_en_vivo(self):
+        self.pausas += 1
+        yield
 
     def update_config(self, **kwargs: Any) -> None:
         self.llamadas_update_config.append(kwargs)

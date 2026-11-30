@@ -95,3 +95,18 @@ class AnimalResponse(AnimalBase):
     created_at: datetime = Field(..., description="Fecha de creación del registro")
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class AnimalFichaPublica(BaseModel):
+    """Ficha reducida de trazabilidad para `/animales/qr/{codigo}` sin sesión (S1/C-01).
+
+    Solo estos 6 campos: sin identificadores internos, corral, peso, genealogía ni foto.
+    """
+    codigo_qr: Optional[str] = None
+    codigo_arete: str
+    raza: str
+    sexo: str
+    fecha_nacimiento: date
+    estado: str
+
+    model_config = ConfigDict(from_attributes=True)

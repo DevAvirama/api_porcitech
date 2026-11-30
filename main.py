@@ -1,37 +1,58 @@
 import asyncio
 import logging
+from typing import Dict, Optional
+
 from fastapi import FastAPI, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
+from slowapi.errors import RateLimitExceeded
+
+from app.core.config import es_produccion, settings
 from app.core.lifespan import lifespan
+from app.core.rate_limit import limiter, manejar_limite_excedido
 from app.api.deps import get_db
 from app.api.v1.api import api_router
 
 logger = logging.getLogger(__name__)
 
+def rutas_documentacion(produccion: bool) -> Dict[str, Optional[str]]:
+    """S8/M-14: Swagger/ReDoc/OpenAPI solo fuera de producción (el esquema enumeraba toda la API)."""
+    if produccion:
+        return {"openapi_url": None, "docs_url": None, "redoc_url": None}
+    return {
+        "openapi_url": f"{settings.API_V1_STR}/openapi.json",
+        "docs_url": f"{settings.API_V1_STR}/docs",
+        "redoc_url": f"{settings.API_V1_STR}/redoc",
+    }
+
+
+_RUTAS_DOCS = rutas_documentacion(es_produccion())
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
     description="API RESTful de PorciTech para Gestión Integral Porcina, Visión Artificial y Analítica TimescaleDB",
-    openapi_url=f"{settings.API_V1_STR}/openapi.json",
-    docs_url=f"{settings.API_V1_STR}/docs",
-    redoc_url=f"{settings.API_V1_STR}/redoc",
     lifespan=lifespan,
+    **_RUTAS_DOCS,
 )
 
-# Configuración de CORS con orígenes explícitos y regex para redes locales
+# Límite de intentos en login y recuperación de contraseña (S8/M-13).
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, manejar_limite_excedido)
+
+# CORS (S8/M-14): solo orígenes explícitos; la regex es opcional (producción la limita a
+# sus subdominios) y los métodos/cabeceras se reducen a los que usa el cliente web.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
-    allow_origin_regex=settings.CORS_ORIGIN_REGEX,
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX or None,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "Accept-Language"],
+    expose_headers=["Content-Disposition", "Retry-After"],
 )
 
 
@@ -59,7 +80,7 @@ async def root():
     return {
         "app": settings.PROJECT_NAME,
         "version": settings.VERSION,
-        "docs": f"{settings.API_V1_STR}/docs",
+        "docs": _RUTAS_DOCS["docs_url"],
         "health": "/health",
     }
 

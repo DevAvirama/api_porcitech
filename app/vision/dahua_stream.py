@@ -1,10 +1,11 @@
 import asyncio
+import contextlib
 import logging
-import os
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, AsyncGenerator, Dict, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, Iterator, Optional, Tuple
+from urllib.parse import quote
 
 import cv2
 import numpy as np
@@ -22,12 +23,9 @@ from app.vision.pipeline import (
     ejecutar_inferencia_morfometrica_sync,
     predict_yolo_safe,
 )
-from app.vision.rtsp_client import mask_rtsp_url
+from app.vision.rtsp_client import abrir_captura_rtsp, mask_rtsp_url
 
 logger = logging.getLogger(__name__)
-
-# Asegurar configuración FFMPEG para RTSP sobre TCP de Dahua
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
 
 MAX_STREAM_CLIENTS = 10
 
@@ -43,10 +41,11 @@ class DahuaStreamManager:
     """
 
     def __init__(self):
-        self.camera_ip: str = getattr(settings, "DAHUA_CAMERA_IP", "192.168.1.108")
-        self.camera_port: int = getattr(settings, "DAHUA_CAMERA_PORT", 554)
-        self.camera_user: str = getattr(settings, "DAHUA_CAMERA_USER", "admin")
-        self.camera_password: str = getattr(settings, "DAHUA_CAMERA_PASSWORD", "admin123")
+        # Sin credenciales por defecto (S8/M-12): vienen solo del .env del servidor.
+        self.camera_ip: str = settings.DAHUA_CAMERA_IP
+        self.camera_port: int = settings.DAHUA_CAMERA_PORT
+        self.camera_user: str = settings.DAHUA_CAMERA_USER or ""
+        self.camera_password: str = settings.DAHUA_CAMERA_PASSWORD or ""
         self.channel: int = 1
         self.subtype: int = 0
         self.pixels_per_cm: Optional[float] = None
@@ -60,6 +59,8 @@ class DahuaStreamManager:
         self._infer_thread: Optional[threading.Thread] = None
         self._active_clients: int = 0
         self._last_client_access: float = 0.0
+        # Capturas/inferencias puntuales en curso: mientras > 0 el hilo en vivo no usa YOLO (S7)
+        self._capturas_en_curso: int = 0
 
         # Almacenamiento de frames, caché JPEG y métricas
         self.raw_frame: Optional[np.ndarray] = None
@@ -101,6 +102,26 @@ class DahuaStreamManager:
         self.yolo_lock = yolo_lock
         if xgb_model is not None:
             self.xgb_model = xgb_model
+
+    @contextlib.contextmanager
+    def pausa_inferencia_en_vivo(self) -> Iterator[None]:
+        """Pausa la inferencia del MJPEG mientras se atiende una captura o foto (S7/A-09).
+
+        El hilo en vivo comparte el lock de YOLO; sin la pausa, cada pesaje esperaría
+        detrás de un fotograma del stream. Admite capturas anidadas o simultáneas.
+        """
+        with self._lock:
+            self._capturas_en_curso += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._capturas_en_curso = max(0, self._capturas_en_curso - 1)
+
+    @property
+    def inferencia_en_vivo_pausada(self) -> bool:
+        with self._lock:
+            return self._capturas_en_curso > 0
 
     def _effective_base_ppc(self) -> float:
         if self.pixels_per_cm and self.pixels_per_cm > 0:
@@ -155,7 +176,7 @@ class DahuaStreamManager:
             sub = subtype if subtype is not None else self.subtype
             creds = ""
             if self.camera_user or self.camera_password:
-                creds = f"{self.camera_user}:{self.camera_password}@"
+                creds = f"{quote(self.camera_user, safe='')}:{quote(self.camera_password, safe='')}@"
             return f"rtsp://{creds}{self.camera_ip}:{self.camera_port}/cam/realmonitor?channel={ch}&subtype={sub}"
 
     def start(self):
@@ -220,11 +241,10 @@ class DahuaStreamManager:
         reconnect_delay = 2.0
         while self._running and not self._stop_event.is_set():
             url = self.build_rtsp_url()
-            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+            cap = abrir_captura_rtsp(url)
             idle_paused = False
 
             try:
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 if not cap.isOpened():
                     with self._lock:
                         self.connected = False
@@ -308,7 +328,7 @@ class DahuaStreamManager:
         while self._running and not self._stop_event.is_set():
             raw = None
             with self._lock:
-                if self.raw_frame is not None and self.connected:
+                if self.raw_frame is not None and self.connected and self._capturas_en_curso == 0:
                     raw = self.raw_frame.copy()
 
             if raw is None or self.yolo_model is None:
@@ -597,8 +617,17 @@ class DahuaStreamManager:
     ) -> Dict[str, Any]:
         """
         Captura un fotograma fresco (o conexión directa RTSP si el stream no está activo/fresco)
-        y ejecuta inferencia morfométrica estricta.
+        y ejecuta inferencia morfométrica estricta, con la inferencia en vivo en pausa.
         """
+        with self.pausa_inferencia_en_vivo():
+            return self._capture_snapshot(model, pixels_per_cm_override, validar_bordes)
+
+    def _capture_snapshot(
+        self,
+        model: Any,
+        pixels_per_cm_override: Optional[float],
+        validar_bordes: bool,
+    ) -> Dict[str, Any]:
         frame_to_process = None
         with self._lock:
             is_fresh = (
@@ -613,9 +642,8 @@ class DahuaStreamManager:
             url = self.build_rtsp_url()
             safe_url = mask_rtsp_url(url)
             inicio = time.monotonic()
-            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+            cap = abrir_captura_rtsp(url)
             try:
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 if not cap.isOpened():
                     raise ConnectionError(f"No se pudo conectar a la cámara Dahua ({safe_url}).")
                 for _ in range(8):

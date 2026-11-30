@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.idempotency import lock_id_local
-from app.api.deps import get_current_user_optional, get_db, require_roles, resolve_user_or_fallback
+from app.api.deps import get_current_user, get_db, require_roles
 from app.models.alimentacion import AlimentacionPlan, AlimentacionRacion
 from app.models.corral import Corral
 from app.models.inventario import InventarioItem, MovimientoInventario
@@ -71,7 +71,7 @@ async def list_raciones(
 async def register_racion(
     body: AlimentacionRacionCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
     """
     Registra el suministro de alimento en un corral, calculando costos y
@@ -133,7 +133,7 @@ async def register_racion(
 
     costo_total = (unidades_descontar * item.costo_unitario).quantize(Decimal("0.01"))
 
-    operario_id = await resolve_user_or_fallback(db, current_user, role="operario")
+    operario_id = current_user.id
     fecha_sum = body.fecha_suministro or datetime.now(timezone.utc)
     racion_id = uuid.uuid4()
 
