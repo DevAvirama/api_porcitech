@@ -83,6 +83,12 @@ class Settings(BaseSettings):
     MOVIL_PESAJE_IA_PERSISTIR: bool = True
 
     # =========================================================================
+    # Zona horaria de la granja (Ola 2 · D5, decisión E): las fechas de pesaje sin
+    # zona se interpretan en esta zona (nombre IANA) en lugar de UTC.
+    # =========================================================================
+    ZONA_HORARIA_GRANJA: str = "America/Bogota"
+
+    # =========================================================================
     # Configuración SMTP Transaccional y Recuperación de Contraseña (HU02)
     # =========================================================================
     SMTP_HOST: str = ""
@@ -101,6 +107,17 @@ class Settings(BaseSettings):
     RATE_LIMIT_STORAGE_URI: str = "memory://"
     RATE_LIMIT_LOGIN: str = "10/minute;50/hour"
     RATE_LIMIT_RECUPERACION: str = "5/minute;20/hour"
+
+    @field_validator("ZONA_HORARIA_GRANJA")
+    @classmethod
+    def _zona_horaria_valida(cls, v: str) -> str:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"ZONA_HORARIA_GRANJA no es una zona IANA válida: {v!r}") from exc
+        return v
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod

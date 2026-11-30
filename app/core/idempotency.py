@@ -7,8 +7,9 @@ se toma un candado transaccional de PostgreSQL (`pg_advisory_xact_lock`) indexad
 el `id_local`. El candado se libera automáticamente al hacer COMMIT o ROLLBACK, por lo
 que la segunda petición espera, vuelve a consultar y encuentra el registro ya creado.
 
-Esto funciona también para `registro_pesos`, que es hipertabla TimescaleDB y no admite
-un índice único sobre `id_local` sin incluir la columna de partición `tiempo`.
+En `registro_pesos` (hipertabla TimescaleDB, que no admite un índice único sobre
+`id_local` sin incluir `tiempo`) la segunda barrera es la tabla normal
+`registro_pesos_idempotencia` con PK `id_local` (Ola 2, D1); ver `pesajes.py`.
 """
 
 import uuid

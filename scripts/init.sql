@@ -496,6 +496,62 @@ CREATE INDEX IF NOT EXISTS idx_registro_pesos_busqueda ON registro_pesos (id_cer
 CREATE INDEX IF NOT EXISTS idx_registro_pesos_corral_tiempo ON registro_pesos (corral_id, tiempo DESC);
 CREATE INDEX IF NOT EXISTS idx_registro_pesos_brin_tiempo ON registro_pesos USING BRIN (tiempo);
 
+-- 4.17 Ola 2 · D2: metadatos de captura y trazabilidad del pesaje (migración *expand*).
+-- Columnas nulables sin valor por defecto: en la hipertabla es un cambio solo de
+-- metadatos (no reescribe chunks). Los valores se validan en la API (TEXT, no enum,
+-- porque cambiarán en las Olas 3 y 6). `id_pesaje_bascula` no puede ser FK: la PK de
+-- la hipertabla es compuesta (tiempo, id_registro, id_cerdo); la API lo valida.
+ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS metodo_calibracion TEXT;
+ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS algoritmo_peso TEXT;
+ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS fuente_captura TEXT;
+ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS angulo_vista TEXT;
+ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS inclinacion_deg DOUBLE PRECISION;
+ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS incertidumbre_kg DOUBLE PRECISION;
+ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS version_modelo TEXT;
+ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS id_pesaje_bascula UUID;
+ALTER TABLE registro_pesos ADD COLUMN IF NOT EXISTS metadatos_captura JSONB;
+CREATE INDEX IF NOT EXISTS idx_registro_pesos_pesaje_bascula
+    ON registro_pesos (id_pesaje_bascula) WHERE id_pesaje_bascula IS NOT NULL;
+
+-- 4.18 Ola 2 · `vision_ai` es el único valor canónico de IA. Backfill idempotente;
+-- el valor `ia_vision` se retira del enum en la migración *contract* (Ola 5, D6).
+UPDATE registro_pesos SET metodo = 'vision_ai' WHERE metodo = 'ia_vision';
+
+-- 4.19 Ola 2 · D1: idempotencia de pesajes por `id_local` (UUID del móvil).
+-- La hipertabla no admite un índice único sobre `id_local` sin incluir `tiempo`, y un
+-- índice (id_local, tiempo) no protege si cada reintento llega con otra hora. Esta
+-- tabla normal da unicidad global, búsqueda por PK y una marca de anulación
+-- (`anulado_en`) para que un reintento tardío no resucite un pesaje borrado.
+-- Se rellena solo al crearla; si hay `id_local` repetidos se conserva el más antiguo.
+DO $$
+DECLARE
+    duplicados BIGINT;
+BEGIN
+    IF to_regclass('public.registro_pesos_idempotencia') IS NULL THEN
+        CREATE TABLE registro_pesos_idempotencia (
+            id_local UUID PRIMARY KEY,
+            id_registro UUID NOT NULL,
+            tiempo TIMESTAMPTZ NOT NULL,
+            id_cerdo UUID NOT NULL,
+            anulado_en TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+        );
+
+        INSERT INTO registro_pesos_idempotencia (id_local, id_registro, tiempo, id_cerdo, created_at)
+        SELECT DISTINCT ON (id_local) id_local, id_registro, tiempo, id_cerdo, created_at
+        FROM registro_pesos
+        WHERE id_local IS NOT NULL
+        ORDER BY id_local, created_at, tiempo
+        ON CONFLICT (id_local) DO NOTHING;
+
+        SELECT count(*) - count(DISTINCT id_local) INTO duplicados
+        FROM registro_pesos WHERE id_local IS NOT NULL;
+        IF duplicados > 0 THEN
+            RAISE NOTICE 'registro_pesos tiene % pesajes con id_local repetido; se indexó el más antiguo de cada uno.', duplicados;
+        END IF;
+    END IF;
+END $$;
+
 -- 5. VISTAS ANALÍTICAS Y CONTINUAS TIMESCALEDB
 
 -- 5.1 Continuous Aggregate: cagg_pesos_diarios_corral
@@ -612,7 +668,8 @@ CREATE INDEX IF NOT EXISTS idx_ciclos_corral_entrada ON corrales_ciclos_sanitari
 -- IDEMPOTENCIA OFFLINE-FIRST: índices únicos parciales sobre id_local (UUID del móvil)
 -- Segunda barrera tras pg_advisory_xact_lock en la API (app/core/idempotency.py).
 -- registro_pesos se excluye: es hipertabla TimescaleDB y un índice único exigiría
--- incluir la columna de partición `tiempo`; allí la protección es el candado de la API.
+-- incluir la columna de partición `tiempo`; allí la unicidad la da la tabla
+-- `registro_pesos_idempotencia` (sección 4.19) además del candado de la API.
 -- Si una base existente ya contiene duplicados, se emite un NOTICE y el arranque continúa.
 -- =====================================================================================
 DO $$

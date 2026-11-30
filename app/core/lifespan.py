@@ -97,6 +97,15 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("ℹ️ Modelo XGBoost no encontrado en %s; operando con ecuación alométrica de Huxley.", resolved_xgb)
 
+    # Huella de los pesos cargados para `version_modelo` de cada pesaje (Ola 2 · D2).
+    from app.vision.contrato import huella_archivo
+
+    app.state.huellas_modelo = {
+        "yolo": await asyncio.to_thread(huella_archivo, resolved_weights) if app.state.yolo_model is not None else None,
+        "xgb": await asyncio.to_thread(huella_archivo, resolved_xgb) if app.state.xgb_model is not None else None,
+    }
+    logger.info("🔖 Huellas de modelos: %s", app.state.huellas_modelo)
+
     # Vincular XGBoost y calibración persistente al gestor de streaming en vivo Dahua
     try:
         from app.vision.dahua_stream import dahua_stream_manager

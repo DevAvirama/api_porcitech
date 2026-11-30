@@ -3,6 +3,8 @@ from typing import Optional, Dict, Any
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.core.fechas import FechaPesaje
+
 
 class BoundingBoxSchema(BaseModel):
     x_min: int = Field(..., description="Coordenada X mínima del recuadro")
@@ -25,13 +27,20 @@ class InferenciaVisionResponse(BaseModel):
     imagen_anotada_base64: Optional[str] = Field(None, description="Imagen de evidencia anotada (data URI JPEG)")
 
 
+CORRAL_OPCIONAL = (
+    "UUID del corral (opcional). Se usa el corral del animal en el servidor; "
+    "el enviado solo cuenta si el animal no tiene corral."
+)
+
+
 class PesajeCamaraRTSPRequest(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
-    corral_id: UUID = Field(..., description="UUID del corral del cerdo")
+    corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     tamano_marcador_cm: float = Field(10.0, gt=1.0, le=100.0)
     validar_bordes: bool = False
     persistir: bool = True
+    id_local: Optional[UUID] = Field(None, description="UUID v4 del cliente para idempotencia (D1)")
 
     @model_validator(mode="before")
     @classmethod
@@ -44,12 +53,13 @@ class PesajeCamaraRTSPRequest(BaseModel):
 
 class PesajeCapturaEnVivoRequest(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
-    corral_id: UUID = Field(..., description="UUID del corral del cerdo")
+    corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     persistir: bool = True
     pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     validar_bordes: bool = False
     channel: Optional[int] = Field(1, ge=1, le=2)
     subtype: Optional[int] = Field(0, ge=0, le=1)
+    id_local: Optional[UUID] = Field(None, description="UUID v4 del cliente para idempotencia (D1)")
 
 
 class DahuaStreamConfigRequest(BaseModel):
@@ -112,6 +122,19 @@ class PesajeVisionResponse(BaseModel):
     id_registro_persistido: Optional[UUID] = None
     tiempo_registro: Optional[datetime] = None
     peso_actual_kg: Optional[float] = None
+    reintento: bool = Field(False, description="True si el id_local ya estaba registrado: se devuelve el pesaje guardado sin repetir la inferencia")
+    fuente_captura: Optional[str] = Field(
+        None, description="'dahua_en_vivo' | 'camara_rtsp' | 'web_upload' | 'movil_n1'"
+    )
+    escala_medida: bool = Field(
+        False,
+        description="True si la escala cm/px se midió en esta captura (ArUco) o es la calibración ArUco de la cámara fija",
+    )
+    motivo_rechazo: Optional[str] = Field(
+        None, description="Código del motivo si la captura no es utilizable (p. ej. 'escala_no_determinable', V2)"
+    )
+    incertidumbre_kg: Optional[float] = Field(None, description="Incertidumbre del peso estimado (null hasta E4)")
+    version_modelo: Optional[str] = Field(None, description="Huella de los pesos que produjeron el peso (yolo-<sha8>+xgb-<sha8>|huxley)")
     mensaje: Optional[str] = None
 
     @model_validator(mode="after")
@@ -149,16 +172,22 @@ class CalibracionEstadoResponse(BaseModel):
 class PesajeDeleteResponse(BaseModel):
     id_registro: UUID
     id_cerdo: UUID
-    peso_actual_kg: float
+    peso_actual_kg: Optional[float] = Field(None, description="Peso del pesaje restante más reciente; null si no queda ninguno (D4)")
     mensaje: str
 
 
 class PesajeManualCreate(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
-    corral_id: UUID = Field(..., description="UUID del corral actual del cerdo")
-    peso_kg: float = Field(..., gt=0, description="Peso registrado en kilogramos")
+    corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
+    peso_kg: float = Field(
+        ..., gt=0, description="Peso en kg; el servidor admite PESO_MIN_KG–PESO_MAX_KG (GET /pesajes/limites)"
+    )
     metodo: Optional[str] = Field("manual", description="Método utilizado ('manual', 'bascula_digital' o 'vision_ai')")
-    tiempo: Optional[datetime] = Field(None, description="Marca de tiempo del pesaje (opcional, por omisión hora actual)")
+    tiempo: Optional[FechaPesaje] = Field(
+        None,
+        description="Marca de tiempo del pesaje en ISO 8601 con zona (por omisión, hora actual). "
+        "Sin zona se interpreta como hora local de la granja (ZONA_HORARIA_GRANJA).",
+    )
     observaciones: Optional[str] = Field(None, description="Observaciones adicionales")
     id_local: Optional[UUID] = Field(None, description="UUID v4 local para idempotencia offline")
 
@@ -182,8 +211,16 @@ class PesajeResponse(BaseModel):
     cerdo_alias: Optional[str] = None
     cerdo_arete: Optional[str] = None
     corral_codigo: Optional[str] = None
+    reintento: bool = Field(False, description="True si el id_local ya estaba registrado (no se creó un pesaje nuevo)")
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class LimitesPesajeResponse(BaseModel):
+    peso_min_kg: float = Field(..., description="Peso mínimo aceptado (kg)")
+    peso_max_kg: float = Field(..., description="Peso máximo aceptado (kg)")
+    margen_futuro_captura_min: int = Field(..., description="Minutos que tiempo_captura puede adelantarse al reloj del servidor")
+    zona_horaria_granja: str = Field(..., description="Zona IANA con que se interpretan las fechas sin zona")
 
 
 class GMDDiariaItem(BaseModel):

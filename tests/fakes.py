@@ -3,9 +3,10 @@ Dobles de prueba para ejecutar la API sin PostgreSQL ni pesos YOLO.
 
 `FakeSession` imita la parte de `AsyncSession` que usan los endpoints: guarda
 objetos ORM en memoria y resuelve `select(Entidad).where(...)` comparando los
-parámetros ligados (str/UUID) contra las columnas de cada objeto. No interpreta
-SQL: basta para identidad (email, id_local, código QR) y devuelve vacío en el
-resto, lo que permite medir si un endpoint llega a tocar la BD.
+parámetros ligados (str/UUID) contra las columnas de cada objeto, respetando
+`order_by` por columna y `limit`; `delete(Entidad).where(...)` quita las filas que
+coinciden. No interpreta más SQL: basta para identidad (email, id_local, código QR)
+y devuelve vacío en el resto, lo que permite medir si un endpoint llega a tocar la BD.
 """
 import contextlib
 import uuid
@@ -14,6 +15,8 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.dml import Delete
 
 from app.core.security import create_password_reset_token, create_session_token
 from app.models.animal import Animal
@@ -57,6 +60,28 @@ def _valores_columnas(obj: Any) -> List[Any]:
     return [getattr(obj, attr.key, None) for attr in mapper.column_attrs]
 
 
+def _ordenar(filas: List[Any], clausulas: Any) -> List[Any]:
+    """Aplica `ORDER BY col [DESC]` por nombre de atributo (NULL primero en DESC, como PG)."""
+    for clausula in reversed(list(clausulas)):
+        descendente = getattr(clausula, "modifier", None) is operators.desc_op
+        columna = getattr(clausula, "element", clausula)
+        clave = getattr(columna, "key", None)
+        if clave is None:
+            continue
+        filas = sorted(
+            filas,
+            key=lambda o: (getattr(o, clave, None) is not None, getattr(o, clave, None) or 0)
+            if descendente
+            else (getattr(o, clave, None) is None, getattr(o, clave, None) or 0),
+            reverse=descendente,
+        )
+    return filas
+
+
+def _filtros(stmt: Any) -> List[Any]:
+    return [v for v in stmt.compile().params.values() if isinstance(v, (str, uuid.UUID))]
+
+
 def _coincide(param: Any, valores: List[Any]) -> bool:
     for valor in valores:
         if isinstance(param, str) and isinstance(valor, str):
@@ -87,6 +112,8 @@ class FakeSession:
     # -- API de AsyncSession --------------------------------------------
     async def execute(self, stmt: Any, params: Optional[dict] = None) -> FakeResult:
         self.usos += 1
+        if isinstance(stmt, Delete):
+            return self._borrar(stmt)
         descripciones = getattr(stmt, "column_descriptions", None)
         if not descripciones or len(descripciones) != 1:
             return FakeResult([])
@@ -94,16 +121,26 @@ class FakeSession:
         # Solo consultas de entidad completa (select(Usuario)), no de columnas.
         if entidad is None or descripciones[0].get("expr") is not entidad:
             return FakeResult([])
-        filtros = [
-            v for v in stmt.compile().params.values()
-            if isinstance(v, (str, uuid.UUID))
-        ]
+        filtros = _filtros(stmt)
         filas = [
             obj for obj in self.objetos.get(entidad, [])
             if getattr(obj, "deleted_at", None) is None
             and all(_coincide(f, _valores_columnas(obj)) for f in filtros)
         ]
+        filas = _ordenar(filas, getattr(stmt, "_order_by_clauses", ()))
+        limite = getattr(stmt, "_limit", None)
+        if isinstance(limite, int):
+            filas = filas[:limite]
         return FakeResult(filas)
+
+    def _borrar(self, stmt: Delete) -> FakeResult:
+        filtros = _filtros(stmt)
+        for cls, objs in self.objetos.items():
+            if getattr(getattr(cls, "__table__", None), "name", None) == stmt.table.name:
+                self.objetos[cls] = [
+                    o for o in objs if not all(_coincide(f, _valores_columnas(o)) for f in filtros)
+                ]
+        return FakeResult([])
 
     async def get(self, cls: Type, ident: Any) -> Any:
         self.usos += 1

@@ -17,3 +17,5 @@ xgboost>=2.0.0
 openpyxl>=3.1.0
 reportlab>=4.1.0
 slowapi>=0.1.9
+# D5: base de zonas IANA para zoneinfo (python:3.11-slim no trae /usr/share/zoneinfo garantizado)
+tzdata
