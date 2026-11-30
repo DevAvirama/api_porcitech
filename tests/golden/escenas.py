@@ -94,7 +94,9 @@ ESCENAS: Tuple[Escena, ...] = (
            (Cerdo("engorde", (640, 360)),), tablero=False, kwargs={"pixels_per_cm_override": 7.0}),
     Escena("E07", "Sin tablero, calibración guardada 6.6", 1280, 720, 7.0,
            (Cerdo("engorde", (640, 360)),), tablero=False,
-           calibracion_guardada={"pixels_per_cm_base1280": 6.6, "marcador_id": 0}),
+           calibracion_guardada={"pixels_per_cm_base1280": 6.6, "marcador_id": 0},
+           # V3: la calibración guardada solo se aplica a fotogramas de la cámara fija.
+           kwargs={"camara_id": "dahua_principal"}),
     Escena("E08", "Sin tablero, modo_movil (escala adaptativa)", 1280, 720, 7.0,
            (Cerdo("engorde", (640, 360)),), tablero=False, kwargs={"modo_movil": True}),
     Escena("E09", "Silueta corta con angulo_vista=auto (factores lateral/oblicuo)", 1280, 720, 7.0,

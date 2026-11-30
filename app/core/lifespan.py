@@ -106,22 +106,22 @@ async def lifespan(app: FastAPI):
     }
     logger.info("🔖 Huellas de modelos: %s", app.state.huellas_modelo)
 
-    # Vincular XGBoost y calibración persistente al gestor de streaming en vivo Dahua
+    # Vincular XGBoost al gestor de streaming en vivo Dahua. La calibración ArUco ya no se
+    # copia al gestor como escala global (V3): el pipeline la resuelve por fotograma y
+    # solo para la cámara fija que la generó.
     try:
         from app.vision.dahua_stream import dahua_stream_manager
-        from app.vision.pipeline import cargar_calibracion_persistente
+        from app.vision.pipeline import camara_de_calibracion, cargar_calibracion_persistente
 
         if app.state.yolo_model is not None:
             dahua_stream_manager.set_model(app.state.yolo_model, app.state.yolo_lock, app.state.xgb_model)
         calib = await asyncio.to_thread(cargar_calibracion_persistente)
         if calib and calib.get("pixels_per_cm_base1280"):
-            await asyncio.to_thread(
-                dahua_stream_manager.update_config,
-                pixels_per_cm=float(calib["pixels_per_cm_base1280"]),
-            )
             logger.info(
-                "📏 Calibración ArUco cargada desde disco: %s px/cm (marcador ID %s).",
+                "📏 Calibración ArUco en disco: %s px/cm para la cámara %s (resolución %s, marcador ID %s).",
                 calib.get("pixels_per_cm_base1280"),
+                camara_de_calibracion(calib),
+                calib.get("resolucion_calibracion"),
                 calib.get("marcador_id"),
             )
     except Exception as stream_exc:

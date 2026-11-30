@@ -155,6 +155,8 @@ class CalibracionArUcoResponse(BaseModel):
     resolucion_captura: str
     fecha_calibracion: str
     imagen_anotada_base64: str
+    camara_id: Optional[str] = Field(None, description="Cámara fija a la que pertenece la calibración (V3)")
+    origen: Optional[str] = Field(None, description="'subida' (foto enviada) | 'camara' (fotograma tomado por el servidor)")
 
 
 class CalibracionEstadoResponse(BaseModel):
@@ -167,6 +169,9 @@ class CalibracionEstadoResponse(BaseModel):
     fecha_calibracion: Optional[str] = None
     yolo_activo: bool
     xgboost_activo: bool
+    camara_id: Optional[str] = Field(None, description="Cámara fija dueña de la calibración (V3)")
+    operador: Optional[str] = None
+    origen: Optional[str] = None
 
 
 class PesajeDeleteResponse(BaseModel):

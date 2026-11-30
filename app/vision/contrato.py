@@ -11,7 +11,9 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
+
+from app.core.config import settings
 
 FUENTE_DAHUA_EN_VIVO = "dahua_en_vivo"
 FUENTE_CAMARA_RTSP = "camara_rtsp"
@@ -34,6 +36,11 @@ METADATOS_NUMERICOS = {
     "ancho_px": (0.0, 20000.0),
     "alto_px": (0.0, 20000.0),
 }
+
+
+def camaras_fijas() -> Set[str]:
+    """Cámaras fijas registradas que pueden tener calibración guardada (V3)."""
+    return {settings.CAMARA_FIJA_ID}
 
 
 class MetadatosInvalidos(ValueError):

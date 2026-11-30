@@ -33,6 +33,14 @@ MIN_AREA_PIXELES = 3000.0
 PESO_MAXIMO_FISIOLOGICO_KG = PESO_MAX_KG  # D7: fuente única en app/core/limites_pesaje.py
 DEFAULT_MARKER_SIZE_CM = settings.ARUCO_MARKER_SIZE_CM
 
+# V3: la calibración guardada solo vale para su cámara fija y para fotogramas con la misma
+# relación de aspecto (±1 %). La resolución puede diferir: la escala base 1280 se lleva
+# al ancho del fotograma (p. ej. calibrada en 1280x720, aplicada al stream 1920x1080).
+TOLERANCIA_ASPECTO_CALIBRACION = 0.01
+# Resolución nominal del stream principal de la Dahua TPC-BF, usada como referencia de
+# aspecto cuando aún no se ha leído ningún fotograma ni hay calibración con resolución.
+RESOLUCION_NOMINAL_CAMARA_FIJA = (1920, 1080)
+
 # Límites de imagen (S6/A-08). Se comprueban con la cabecera, antes de decodificar.
 MAX_IMAGE_PIXELS = 40_000_000  # 40 MP (una foto de móvil de 12 MP ocupa 4032x3024)
 MAX_LADO_INFERENCIA_PX = 2048  # lado mayor con que se entrega la imagen a YOLO
@@ -118,11 +126,19 @@ def guardar_calibracion_persistente(
     marcador_id: int,
     resolucion: str,
     diccionario: str = "DICT_4X4_100",
+    camara_id: Optional[str] = None,
+    operador: Optional[str] = None,
+    origen: str = "subida",
 ) -> Dict[str, Any]:
-    """Persiste atómicamente la calibración métrica ArUco en CAMERA_CALIBRATION_PATH (volumen en producción)."""
+    """Persiste atómicamente la calibración métrica ArUco en CAMERA_CALIBRATION_PATH (volumen en producción).
+
+    V3: la calibración pertenece a `camara_id` (por omisión la cámara fija) y registra quién
+    la hizo (`operador`) y de dónde salió el fotograma (`origen`: "subida" o "camara").
+    """
     calib_path = _resolve_calibration_path()
     calib_path.parent.mkdir(parents=True, exist_ok=True)
     datos = {
+        "camara_id": camara_id or settings.CAMARA_FIJA_ID,
         "pixels_per_cm_base1280": round(float(pixels_per_cm_1280), 4),
         "tamano_marcador_cm": float(tamano_marcador_cm),
         "marcador_id": int(marcador_id),
@@ -130,6 +146,8 @@ def guardar_calibracion_persistente(
         "resolucion_calibracion": resolucion,
         "ancho_referencia": DEFAULT_REF_WIDTH,
         "fecha_calibracion": datetime.now(timezone.utc).isoformat(),
+        "operador": operador,
+        "origen": origen,
         "estado": "calibrado",
     }
     with _CALIBRATION_LOCK:
@@ -151,6 +169,48 @@ def guardar_calibracion_persistente(
                 except OSError:
                     pass
     return datos
+
+
+def camara_de_calibracion(calib: Dict[str, Any]) -> str:
+    """Cámara dueña de una calibración; un JSON heredado sin `camara_id` es de la cámara fija."""
+    return str(calib.get("camara_id") or settings.CAMARA_FIJA_ID)
+
+
+def parsear_resolucion(texto: Any) -> Optional[Tuple[int, int]]:
+    """"1280x720" -> (1280, 720); None si no se puede interpretar."""
+    try:
+        ancho, alto = (int(v) for v in str(texto).lower().split("x", 1))
+    except (TypeError, ValueError):
+        return None
+    return (ancho, alto) if ancho > 0 and alto > 0 else None
+
+
+def aspecto_compatible(ancho: int, alto: int, ref_ancho: int, ref_alto: int) -> bool:
+    """Misma relación de aspecto (±1 %) entre un fotograma y su referencia."""
+    if min(ancho, alto, ref_ancho, ref_alto) <= 0:
+        return False
+    aspecto, aspecto_ref = ancho / float(alto), ref_ancho / float(ref_alto)
+    return abs(aspecto / aspecto_ref - 1.0) <= TOLERANCIA_ASPECTO_CALIBRACION
+
+
+def calibracion_aplicable(
+    calib: Optional[Dict[str, Any]], camara_id: Optional[str], ancho: int, alto: int
+) -> Tuple[bool, str]:
+    """¿Se puede usar la calibración guardada para este fotograma? (aplicable, motivo)."""
+    if not calib or not calib.get("pixels_per_cm_base1280"):
+        return False, "no hay calibración guardada"
+    if not camara_id:
+        return False, "la imagen no proviene de una cámara fija"
+    duena = camara_de_calibracion(calib)
+    if duena != camara_id:
+        return False, f"la calibración es de la cámara {duena!r}, no de {camara_id!r}"
+    referencia = parsear_resolucion(calib.get("resolucion_calibracion"))
+    if referencia is not None and not aspecto_compatible(ancho, alto, *referencia):
+        return False, (
+            f"el fotograma {ancho}x{alto} no tiene la relación de aspecto de la calibración "
+            f"{referencia[0]}x{referencia[1]}"
+        )
+    return True, "ok"
 
 
 def resolve_pig_class_ids(model: Any) -> Optional[List[int]]:
@@ -348,6 +408,7 @@ def resolver_escala(
     tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
     pixels_per_cm_override: Optional[float] = None,
     dibujar: bool = True,
+    camara_id: Optional[str] = None,
 ) -> EscalaResuelta:
     """Única fuente de la escala px/cm del pipeline (V1): `/vision`, capturas Dahua/RTSP y HUD.
 
@@ -355,8 +416,12 @@ def resolver_escala(
     Con ArUco se usa el px/cm MEDIDO en esta imagen, sin normalizar por el ancho ni
     desnormalizar por el lado mayor (ese par de conversiones era el defecto V-01 en fotos
     verticales: −45 % a −70 % de peso).
+
+    V3: la calibración guardada solo se usa si `camara_id` es la cámara fija que la generó
+    y el fotograma tiene su relación de aspecto. Las fotos subidas (`camara_id=None`)
+    nunca la usan.
     """
-    _, ancho = img.shape[:2]
+    alto, ancho = img.shape[:2]
     resultado_aruco = detectar_marcador_aruco(img, tamano_marcador_cm=tamano_marcador_cm, dibujar=dibujar)
     if resultado_aruco is not None:
         return EscalaResuelta(
@@ -375,10 +440,13 @@ def resolver_escala(
         metodo = "manual_parametro"
     else:
         calib = cargar_calibracion_persistente()
-        if calib and calib.get("pixels_per_cm_base1280"):
+        aplicable, motivo = calibracion_aplicable(calib, camara_id, ancho, alto)
+        if aplicable:
             base_ppc = float(calib["pixels_per_cm_base1280"])
             metodo = "aruco_guardado"
             aruco_id = calib.get("marcador_id")
+        elif camara_id and calib:
+            logger.warning("Calibración guardada no aplicable a la cámara %s: %s.", camara_id, motivo)
     return EscalaResuelta(
         ppc_efectivo=ppc_para_ancho(base_ppc, ancho),
         base_ppc_1280=base_ppc,
@@ -527,7 +595,13 @@ def ejecutar_inferencia_morfometrica_sync(
     tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
     angulo_vista: Optional[str] = "auto",
     modo_movil: bool = False,
+    camara_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Inferencia morfométrica de un fotograma.
+
+    `camara_id`: cámara fija de la que proviene el fotograma (Dahua/RTSP); None para fotos
+    subidas, que nunca usan la calibración guardada (V3).
+    """
     alto_orig, ancho_orig = img_bgr.shape[:2]
     img_anotada = img_bgr.copy()
     angulo_solicitado = _normalizar_angulo_vista(angulo_vista)
@@ -537,6 +611,7 @@ def ejecutar_inferencia_morfometrica_sync(
         img_anotada,
         tamano_marcador_cm=tamano_marcador_cm,
         pixels_per_cm_override=pixels_per_cm_override,
+        camara_id=camara_id,
     )
     metodo_calibracion = escala.metodo
     base_ppc = escala.base_ppc_1280

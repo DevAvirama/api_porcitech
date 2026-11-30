@@ -14,6 +14,8 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple, Type
 
+import numpy as np
+
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.dml import Delete
@@ -253,6 +255,9 @@ class FakeDahuaManager:
         self.yolo_model = object()
         self.llamadas_update_config: List[Dict[str, Any]] = []
         self.pausas = 0
+        self.ultima_resolucion = None
+        self.overrides_limpiados = 0
+        self.fotograma = np.zeros((720, 1280, 3), dtype=np.uint8)
 
     def set_model(self, *args: Any, **kwargs: Any) -> None:
         pass
@@ -264,6 +269,12 @@ class FakeDahuaManager:
 
     def update_config(self, **kwargs: Any) -> None:
         self.llamadas_update_config.append(kwargs)
+
+    def limpiar_override_escala(self) -> None:
+        self.overrides_limpiados += 1
+
+    def obtener_fotograma(self):
+        return self.fotograma.copy()
 
     def get_status(self) -> Dict[str, Any]:
         return {

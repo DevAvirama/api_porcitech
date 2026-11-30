@@ -18,6 +18,7 @@ from app.vision.pipeline import (
     _estimar_peso_hibrido,
     calcular_ancho_toracico_px,
     calcular_momentos_hu,
+    calibracion_aplicable,
     cargar_calibracion_persistente,
     ejecutar_inferencia_morfometrica_sync,
     ppc_para_ancho,
@@ -48,7 +49,11 @@ class DahuaStreamManager:
         self.camera_password: str = settings.DAHUA_CAMERA_PASSWORD or ""
         self.channel: int = 1
         self.subtype: int = 0
+        # Override manual de escala fijado por un administrador en /stream/config. La
+        # calibración ArUco guardada NO se copia aquí (V3): se resuelve por fotograma.
         self.pixels_per_cm: Optional[float] = None
+        # Resolución (ancho, alto) del último fotograma leído; referencia de aspecto (V3).
+        self.ultima_resolucion: Optional[Tuple[int, int]] = None
 
         # Estados de control y sincronización
         self._lock = threading.Lock()
@@ -123,13 +128,19 @@ class DahuaStreamManager:
         with self._lock:
             return self._capturas_en_curso > 0
 
-    def _effective_base_ppc(self) -> float:
+    def _effective_base_ppc(self, ancho: int, alto: int) -> float:
         if self.pixels_per_cm and self.pixels_per_cm > 0:
             return float(self.pixels_per_cm)
         calib = cargar_calibracion_persistente()
-        if calib and calib.get("pixels_per_cm_base1280"):
+        aplicable, _ = calibracion_aplicable(calib, settings.CAMARA_FIJA_ID, ancho, alto)
+        if aplicable:
             return float(calib["pixels_per_cm_base1280"])
         return float(DEFAULT_PIXELS_PER_CM_AT_1280)
+
+    def limpiar_override_escala(self) -> None:
+        """Tras una calibración ArUco nueva, la escala vuelve a salir del archivo (V3)."""
+        with self._lock:
+            self.pixels_per_cm = None
 
     def update_config(
         self,
@@ -287,6 +298,7 @@ class DahuaStreamManager:
 
                     with self._lock:
                         self.raw_frame = frame
+                        self.ultima_resolucion = (int(frame.shape[1]), int(frame.shape[0]))
                         self._frame_seq += 1
                         self.last_frame_time = time.time()
                         self.connected = True
@@ -351,7 +363,7 @@ class DahuaStreamManager:
         Ejecuta predicción YOLO thread-safe + XGBoost/Alometría en tiempo real y pinta HUD.
         """
         alto_orig, ancho_orig = frame.shape[:2]
-        pixels_per_cm_efectivo = ppc_para_ancho(self._effective_base_ppc(), ancho_orig)
+        pixels_per_cm_efectivo = ppc_para_ancho(self._effective_base_ppc(ancho_orig, alto_orig), ancho_orig)
 
         resultados = predict_yolo_safe(self.yolo_model, frame, conf=0.35, imgsz=640)
 
@@ -621,12 +633,8 @@ class DahuaStreamManager:
         with self.pausa_inferencia_en_vivo():
             return self._capture_snapshot(model, pixels_per_cm_override, validar_bordes)
 
-    def _capture_snapshot(
-        self,
-        model: Any,
-        pixels_per_cm_override: Optional[float],
-        validar_bordes: bool,
-    ) -> Dict[str, Any]:
+    def obtener_fotograma(self) -> np.ndarray:
+        """Fotograma fresco de la cámara fija: el del lector en vivo (≤2 s) o uno por RTSP directo."""
         frame_to_process = None
         with self._lock:
             is_fresh = (
@@ -657,6 +665,17 @@ class DahuaStreamManager:
                 frame_to_process = frame
             finally:
                 cap.release()
+            with self._lock:
+                self.ultima_resolucion = (int(frame_to_process.shape[1]), int(frame_to_process.shape[0]))
+        return frame_to_process
+
+    def _capture_snapshot(
+        self,
+        model: Any,
+        pixels_per_cm_override: Optional[float],
+        validar_bordes: bool,
+    ) -> Dict[str, Any]:
+        frame_to_process = self.obtener_fotograma()
 
         # Solo aplicar override manual si se envió explícitamente (respetando ArUco y calibracion_camara.json)
         return ejecutar_inferencia_morfometrica_sync(
@@ -666,6 +685,7 @@ class DahuaStreamManager:
             conf_threshold=0.45,
             validar_bordes=validar_bordes,
             xgb_model=self.xgb_model,
+            camara_id=settings.CAMARA_FIJA_ID,
         )
 
     def get_status(self) -> Dict[str, Any]:

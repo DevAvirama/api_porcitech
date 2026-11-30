@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import pytest
 
+from app.core.config import settings
 from app.vision import pipeline
 from tests.yolo_falso import resultado_yolo_falso
 
@@ -103,7 +104,9 @@ def test_resolver_escala_base1280_se_convierte_por_el_ancho(monkeypatch):
     """Override y calibración guardada están referidos a 1280 px de ancho (como se guardan)."""
     monkeypatch.setattr(pipeline, "cargar_calibracion_persistente", lambda: {"pixels_per_cm_base1280": 6.6})
     lienzo = np.full((1080, 1920, 3), 255, dtype=np.uint8)
-    escala = pipeline.resolver_escala(lienzo, pixels_per_cm_override=None, dibujar=False)
+    escala = pipeline.resolver_escala(
+        lienzo, pixels_per_cm_override=None, dibujar=False, camara_id=settings.CAMARA_FIJA_ID
+    )
     assert escala.metodo == "aruco_guardado"
     assert escala.ppc_efectivo == pytest.approx(6.6 * 1920 / 1280)
     escala = pipeline.resolver_escala(lienzo, pixels_per_cm_override=7.0, dibujar=False)

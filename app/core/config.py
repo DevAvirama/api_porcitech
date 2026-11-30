@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     # archivo aún no existe se lee weights/calibracion_camara.json de la imagen.
     CAMERA_CALIBRATION_PATH: str = "weights/calibracion_camara.json"
     ARUCO_MARKER_SIZE_CM: float = 10.0
+    # V3: identificador de la cámara fija (Dahua) dueña de la calibración guardada. La
+    # calibración solo se aplica a fotogramas de esa cámara; un JSON heredado sin
+    # `camara_id` se asigna a ella.
+    CAMARA_FIJA_ID: str = "dahua_principal"
 
     # =========================================================================
     # Configuración de Cámara Dahua TPC-BF (Bi-spectrum Térmica y Óptica)
