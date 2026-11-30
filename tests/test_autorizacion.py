@@ -12,9 +12,13 @@ Cada grupo tiene un control que pasa hoy con el mismo montaje.
 """
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 
+import jwt
 import pytest
 
+from app.core.config import settings
+from app.core.security import ALGORITHM
 from main import app
 from tests.fakes import (
     bearer,
@@ -33,7 +37,6 @@ def _xfail(defecto: str, reason: str):
     return pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"{defecto}: {reason}")
 
 
-XFAIL_S2 = _xfail("S2/A-01", "el token de reset se acepta como token de acceso; se corrige en S2 (Ola 1)")
 XFAIL_S3 = _xfail("S3/A-02", "falta RBAC o existe fallback anónimo; se corrige en S3 (Ola 1)")
 
 
@@ -143,7 +146,6 @@ def test_s2_control_token_de_acceso_autentica(client, admin):
     assert resp.json()["email"] == admin.email
 
 
-@XFAIL_S2
 def test_s2_token_reset_rechazado_en_get_current_user(client, admin):
     resp = client.get(f"{API}/auth/me", headers=bearer(token_reset(admin)))
     assert resp.status_code == 401, f"/auth/me aceptó un token de reset ({resp.status_code})"
@@ -154,12 +156,41 @@ def test_s2_control_sin_token_en_produccion_es_401(client):
     assert resp.status_code == 401, resp.text
 
 
-@XFAIL_S2
 def test_s2_token_reset_rechazado_en_get_current_user_optional(client, admin):
     resp = client.delete(f"{API}/pesajes/{uuid.uuid4()}", headers=bearer(token_reset(admin)))
     assert resp.status_code == 401, (
         f"DELETE /pesajes aceptó un token de reset como identidad ({resp.status_code})"
     )
+
+
+def test_s2_token_de_sesion_heredado_sin_typ_rechazado(client, admin):
+    """Tokens emitidos antes de S2 (sin `typ`) dejan de valer: todos vuelven a iniciar sesión."""
+    ahora = datetime.now(timezone.utc)
+    heredado = jwt.encode(
+        {"sub": str(admin.id), "email": admin.email, "rol": admin.rol, "iat": ahora,
+         "exp": ahora + timedelta(minutes=30)},
+        settings.SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    resp = client.get(f"{API}/auth/me", headers=bearer(heredado))
+    assert resp.status_code == 401, resp.text
+
+
+def test_s2_token_de_sesion_no_sirve_para_reset_password(client, admin):
+    resp = client.post(
+        f"{API}/auth/reset-password", json={"token": token_acceso(admin), "new_password": "OtraClave123"}
+    )
+    assert resp.status_code == 400, resp.text
+    assert admin.password_hash == "$2b$12$hash.de.prueba.no.valido"
+
+
+def test_s2_control_token_reset_sigue_restableciendo(client, db, admin):
+    hash_anterior = admin.password_hash
+    resp = client.post(
+        f"{API}/auth/reset-password", json={"token": token_reset(admin), "new_password": "OtraClave123"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert admin.password_hash != hash_anterior and db.commits == 1
 
 
 # ---------------------------------------------------------------------------
