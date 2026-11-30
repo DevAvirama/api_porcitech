@@ -16,6 +16,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from ultralytics import YOLO
 
 from app.core.config import settings
+from app.core.limites_pesaje import PESO_MAX_KG
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,7 @@ COEF_ALOMETRICO_A = settings.COEF_ALOMETRICO_A
 EXPONENTE_ALOMETRICO_B = settings.EXPONENTE_ALOMETRICO_B
 FACTOR_OCUPACION_DORSAL = settings.FACTOR_OCUPACION_DORSAL
 MIN_AREA_PIXELES = 3000.0
-PESO_MAXIMO_FISIOLOGICO_KG = 500.0
+PESO_MAXIMO_FISIOLOGICO_KG = PESO_MAX_KG  # D7: fuente única en app/core/limites_pesaje.py
 DEFAULT_MARKER_SIZE_CM = settings.ARUCO_MARKER_SIZE_CM
 
 # Límites de imagen (S6/A-08). Se comprueban con la cabecera, antes de decodificar.

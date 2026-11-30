@@ -4,7 +4,7 @@ import logging
 import os
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -14,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.errores import ErrorConCodigo
-from app.core.fechas import FechaCaptura
+from app.core.fechas import MARGEN_FUTURO_CAPTURA, FechaCaptura
+from app.core.limites_pesaje import ESTADOS_ANIMAL_INACTIVOS, PESO_MAX_KG, PESO_MIN_KG, peso_en_rango
 from app.core.idempotency import lock_id_local
 from app.api.deps import (
     get_current_user,
@@ -37,6 +38,7 @@ from app.schemas.pesaje import (
     DahuaLiveStatusResponse,
     DahuaStreamConfigRequest,
     GMDDiariaItem,
+    LimitesPesajeResponse,
     PesajeCamaraRTSPRequest,
     PesajeCapturaEnVivoRequest,
     PesajeDeleteResponse,
@@ -47,7 +49,6 @@ from app.schemas.pesaje import (
 from app.vision.pipeline import (
     DEFAULT_MARKER_SIZE_CM,
     DEFAULT_PIXELS_PER_CM_AT_1280,
-    PESO_MAXIMO_FISIOLOGICO_KG,
     ImagenDemasiadoGrande,
     cargar_calibracion_persistente,
     decodificar_bytes_imagen_sync,
@@ -164,6 +165,68 @@ async def _confirmar_pesaje(
     return None
 
 
+# ---------------------------------------------------------------------------
+# Reglas comunes de todo pesaje (D7-BE): animal activo, corral, rango de peso.
+# ---------------------------------------------------------------------------
+async def _resolver_animal_y_corral(
+    db: AsyncSession,
+    id_cerdo: uuid.UUID,
+    corral_id: Optional[uuid.UUID],
+    *,
+    avisar_discrepancia: bool = True,
+) -> Tuple[Animal, Corral]:
+    """Animal existente y activo, y el corral donde se registra el pesaje.
+
+    El corral es el del animal en el servidor; si el cliente envía otro se ignora con un
+    aviso en el log (decisión F). Solo si el animal no tiene corral se usa el enviado.
+    """
+    animal = await db.get(Animal, id_cerdo)
+    if not animal or animal.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No se encontró el animal con ID {id_cerdo}.")
+    if animal.estado in ESTADOS_ANIMAL_INACTIVOS:
+        raise ErrorConCodigo(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "animal_inactivo",
+            f"El animal {animal.codigo_arete} está en estado '{animal.estado}': no se le registran pesajes.",
+        )
+
+    if animal.corral_id is not None:
+        if corral_id is not None and corral_id != animal.corral_id and avisar_discrepancia:
+            logger.warning(
+                "Pesaje del animal %s: corral_id enviado %s distinto del corral del animal %s; se usa el del servidor.",
+                id_cerdo,
+                corral_id,
+                animal.corral_id,
+            )
+        corral_destino = animal.corral_id
+    else:
+        corral_destino = corral_id
+    if corral_destino is None:
+        raise ErrorConCodigo(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "corral_requerido",
+            "El animal no tiene corral asignado: envíe corral_id para registrar el pesaje.",
+        )
+
+    corral = await db.get(Corral, corral_destino)
+    if not corral or corral.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No se encontró el corral con ID {corral_destino}.")
+    return animal, corral
+
+
+def _validar_peso(peso: float, *, estimado: bool = False) -> None:
+    if peso_en_rango(peso):
+        return
+    if estimado:
+        detalle = (
+            f"Peso estimado fuera de rango fisiológico ({peso} kg; admitido {PESO_MIN_KG}–{PESO_MAX_KG} kg). "
+            "No se persistió. Revise el factor de calibración pixels_per_cm o la altura de la cámara."
+        )
+    else:
+        detalle = f"peso_kg debe estar entre {PESO_MIN_KG} y {PESO_MAX_KG} kg (recibido {peso})."
+    raise ErrorConCodigo(status.HTTP_422_UNPROCESSABLE_ENTITY, "peso_fuera_de_rango", detalle)
+
+
 async def _persistir_pesaje_vision(
     db: AsyncSession,
     id_cerdo: uuid.UUID,
@@ -182,22 +245,9 @@ async def _persistir_pesaje_vision(
             return existente
 
     peso = float(resultado["peso_estimado_kg"])
-    if peso <= 0 or peso > PESO_MAXIMO_FISIOLOGICO_KG:
-        raise ErrorConCodigo(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "peso_fuera_de_rango",
-            f"Peso estimado fuera de rango fisiológico ({peso} kg). No se persistió. "
-            "Revise el factor de calibración pixels_per_cm o la altura de la cámara.",
-        )
-
-    animal = await db.get(Animal, id_cerdo)
-    if not animal or animal.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No se encontró el animal con ID {id_cerdo}.")
-
-    target_corral_id = corral_id or animal.corral_id
-    corral = await db.get(Corral, target_corral_id) if target_corral_id else None
-    if not corral or corral.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No se encontró el corral con ID {target_corral_id}.")
+    _validar_peso(peso, estimado=True)
+    # El aviso de corral distinto ya salió en las comprobaciones previas.
+    animal, corral = await _resolver_animal_y_corral(db, id_cerdo, corral_id, avisar_discrepancia=False)
 
     tiempo = tiempo_captura or datetime.now(timezone.utc)
     nuevo_id = uuid.uuid4()
@@ -212,7 +262,7 @@ async def _persistir_pesaje_vision(
         tiempo=tiempo,
         id_registro=nuevo_id,
         id_cerdo=id_cerdo,
-        corral_id=target_corral_id,
+        corral_id=corral.id,
         peso_kg=peso,
         metodo="vision_ai",
         confianza_ia=resultado["confianza"],
@@ -243,25 +293,27 @@ async def _comprobaciones_previas(
     id_local: Optional[uuid.UUID],
     fuente: str,
     *,
-    id_cerdo: Optional[uuid.UUID] = None,
+    id_cerdo: uuid.UUID,
+    corral_id: Optional[uuid.UUID] = None,
     id_pesaje_bascula: Optional[uuid.UUID] = None,
 ) -> Optional[PesajeVisionResponse]:
     """Todo lo que se resuelve con la BD ANTES de capturar o invocar YOLO (sin candado).
 
     - `id_local` ya registrado: devuelve la respuesta guardada (`reintento: true`);
       anulado: 404 `pesaje_anulado`.
+    - Animal existente y activo (422 `animal_inactivo`) y corral resoluble (D7).
     - `id_pesaje_bascula`: debe ser un pesaje de báscula del mismo animal (422).
     Si sigue adelante, cierra la transacción de lectura para no retenerla durante la
-    inferencia; la comprobación de `id_local` se repite con `lock_id_local` al persistir.
+    inferencia; todo se repite (con `lock_id_local`) al persistir.
     """
     if id_local is not None:
         registro = await _buscar_pesaje_por_id_local(db, id_local)
         if registro is not None:
             return await _respuesta_vision_reintento(db, registro, fuente)
+    await _resolver_animal_y_corral(db, id_cerdo, corral_id)
     if id_pesaje_bascula is not None:
         await _validar_pesaje_bascula(db, id_pesaje_bascula, id_cerdo)
-    if id_local is not None or id_pesaje_bascula is not None:
-        await db.rollback()
+    await db.rollback()
     return None
 
 
@@ -597,7 +649,7 @@ async def estimar_peso_vision(
     va_a_persistir = bool(persistir and id_cerdo)
     if va_a_persistir:
         previa = await _comprobaciones_previas(
-            db, id_local, "archivo", id_cerdo=id_cerdo, id_pesaje_bascula=id_pesaje_bascula
+            db, id_local, "archivo", id_cerdo=id_cerdo, corral_id=corral_id, id_pesaje_bascula=id_pesaje_bascula
         )
         if previa is not None:
             return previa
@@ -749,7 +801,9 @@ async def capturar_peso_en_vivo(
 ) -> PesajeVisionResponse:
 
     if payload.persistir:
-        previa = await _comprobaciones_previas(db, payload.id_local, "dahua_en_vivo")
+        previa = await _comprobaciones_previas(
+            db, payload.id_local, "dahua_en_vivo", id_cerdo=payload.id_cerdo, corral_id=payload.corral_id
+        )
         if previa is not None:
             return previa
 
@@ -808,7 +862,9 @@ async def estimar_peso_camara_rtsp(
     await _validar_camara(rtsp_url, es_url=True)
 
     if payload.persistir:
-        previa = await _comprobaciones_previas(db, payload.id_local, "camara_rtsp")
+        previa = await _comprobaciones_previas(
+            db, payload.id_local, "camara_rtsp", id_cerdo=payload.id_cerdo, corral_id=payload.corral_id
+        )
         if previa is not None:
             return previa
 
@@ -844,6 +900,21 @@ async def estimar_peso_camara_rtsp(
         )
 
     return await _responder_vision(db, resultado, "camara_rtsp", persistencia, captura)
+
+
+@router.get(
+    "/limites",
+    response_model=LimitesPesajeResponse,
+    summary="Límites de validación de los pesajes",
+    description="Rango de peso aceptado y reglas de fecha que aplica el servidor; web y móvil validan con estos valores.",
+)
+async def obtener_limites_pesaje() -> LimitesPesajeResponse:
+    return LimitesPesajeResponse(
+        peso_min_kg=PESO_MIN_KG,
+        peso_max_kg=PESO_MAX_KG,
+        margen_futuro_captura_min=int(MARGEN_FUTURO_CAPTURA.total_seconds() // 60),
+        zona_horaria_granja=settings.ZONA_HORARIA_GRANJA,
+    )
 
 
 @router.delete(
@@ -924,21 +995,9 @@ async def create_pesaje_manual(
         if existente is not None:
             return await _respuesta_manual_reintento(db, existente)
 
-    # 1. Validar existencia del animal
-    animal = await db.get(Animal, pesaje_in.id_cerdo)
-    if not animal or animal.deleted_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No se encontró el animal con ID {pesaje_in.id_cerdo}.",
-        )
-
-    # 2. Validar existencia del corral
-    corral = await db.get(Corral, pesaje_in.corral_id)
-    if not corral or corral.deleted_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No se encontró el corral con ID {pesaje_in.corral_id}.",
-        )
+    # 1. Rango de peso común (D7) y animal activo con su corral (el del servidor manda)
+    _validar_peso(float(pesaje_in.peso_kg))
+    animal, corral = await _resolver_animal_y_corral(db, pesaje_in.id_cerdo, pesaje_in.corral_id)
 
     # 3. Formatear y persistir registro en TimescaleDB
     tiempo_pesaje = pesaje_in.tiempo or datetime.now(timezone.utc)
@@ -955,7 +1014,7 @@ async def create_pesaje_manual(
         tiempo=tiempo_pesaje,
         id_registro=nuevo_id,
         id_cerdo=pesaje_in.id_cerdo,
-        corral_id=pesaje_in.corral_id,
+        corral_id=corral.id,
         peso_kg=float(pesaje_in.peso_kg),
         metodo=metodo_val,
         observaciones=pesaje_in.observaciones,
@@ -974,7 +1033,7 @@ async def create_pesaje_manual(
         id_registro=nuevo_id,
         tiempo=tiempo_pesaje,
         id_cerdo=pesaje_in.id_cerdo,
-        corral_id=pesaje_in.corral_id,
+        corral_id=corral.id,
         peso_kg=float(pesaje_in.peso_kg),
         metodo=metodo_val,
         confianza_ia=None,

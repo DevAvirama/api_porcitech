@@ -27,9 +27,15 @@ class InferenciaVisionResponse(BaseModel):
     imagen_anotada_base64: Optional[str] = Field(None, description="Imagen de evidencia anotada (data URI JPEG)")
 
 
+CORRAL_OPCIONAL = (
+    "UUID del corral (opcional). Se usa el corral del animal en el servidor; "
+    "el enviado solo cuenta si el animal no tiene corral."
+)
+
+
 class PesajeCamaraRTSPRequest(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
-    corral_id: UUID = Field(..., description="UUID del corral del cerdo")
+    corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     tamano_marcador_cm: float = Field(10.0, gt=1.0, le=100.0)
     validar_bordes: bool = False
@@ -47,7 +53,7 @@ class PesajeCamaraRTSPRequest(BaseModel):
 
 class PesajeCapturaEnVivoRequest(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
-    corral_id: UUID = Field(..., description="UUID del corral del cerdo")
+    corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     persistir: bool = True
     pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     validar_bordes: bool = False
@@ -172,8 +178,10 @@ class PesajeDeleteResponse(BaseModel):
 
 class PesajeManualCreate(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
-    corral_id: UUID = Field(..., description="UUID del corral actual del cerdo")
-    peso_kg: float = Field(..., gt=0, description="Peso registrado en kilogramos")
+    corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
+    peso_kg: float = Field(
+        ..., gt=0, description="Peso en kg; el servidor admite PESO_MIN_KG–PESO_MAX_KG (GET /pesajes/limites)"
+    )
     metodo: Optional[str] = Field("manual", description="Método utilizado ('manual', 'bascula_digital' o 'vision_ai')")
     tiempo: Optional[FechaPesaje] = Field(
         None,
@@ -206,6 +214,13 @@ class PesajeResponse(BaseModel):
     reintento: bool = Field(False, description="True si el id_local ya estaba registrado (no se creó un pesaje nuevo)")
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class LimitesPesajeResponse(BaseModel):
+    peso_min_kg: float = Field(..., description="Peso mínimo aceptado (kg)")
+    peso_max_kg: float = Field(..., description="Peso máximo aceptado (kg)")
+    margen_futuro_captura_min: int = Field(..., description="Minutos que tiempo_captura puede adelantarse al reloj del servidor")
+    zona_horaria_granja: str = Field(..., description="Zona IANA con que se interpretan las fechas sin zona")
 
 
 class GMDDiariaItem(BaseModel):
