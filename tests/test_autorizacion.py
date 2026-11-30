@@ -33,10 +33,8 @@ def _xfail(defecto: str, reason: str):
     return pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"{defecto}: {reason}")
 
 
-XFAIL_S1 = _xfail("S1/C-01", "la ruta no exige Depends(get_current_user); se corrige en S1 (Ola 1)")
 XFAIL_S2 = _xfail("S2/A-01", "el token de reset se acepta como token de acceso; se corrige en S2 (Ola 1)")
 XFAIL_S3 = _xfail("S3/A-02", "falta RBAC o existe fallback anónimo; se corrige en S3 (Ola 1)")
-XFAIL_QR = _xfail("S1/C-01", "/animales/qr devuelve la ficha completa sin token; se corrige en S1 (Ola 1)")
 
 
 # ---------------------------------------------------------------------------
@@ -54,55 +52,6 @@ ALLOWLIST_PUBLICA = {
     ("GET", f"{API}/animales/qr/{{codigo_qr}}"),
 }
 
-# Rutas que hoy responden sin token (sondeo del 2026-11-29 en ENVIRONMENT=development).
-# Cada una es un xfail estricto: al protegerla, hay que quitarla de esta lista.
-BRECHAS_S1_CONOCIDAS = {
-    ("DELETE", f"{API}/pesajes/{{id_registro}}"),
-    ("GET", f"{API}/alimentacion/conversion-alimenticia"),
-    ("GET", f"{API}/alimentacion/planes"),
-    ("GET", f"{API}/alimentacion/raciones"),
-    ("GET", f"{API}/animales"),
-    ("GET", f"{API}/animales/{{id}}"),
-    ("GET", f"{API}/corrales"),
-    ("GET", f"{API}/corrales/auditoria-vacios"),
-    ("GET", f"{API}/corrales/{{id}}"),
-    ("GET", f"{API}/dashboard/alerts"),
-    ("GET", f"{API}/dashboard/kpis"),
-    ("GET", f"{API}/dashboard/recent-activity"),
-    ("GET", f"{API}/inventario/categorias"),
-    ("GET", f"{API}/inventario/items"),
-    ("GET", f"{API}/inventario/items/{{id}}"),
-    ("GET", f"{API}/inventario/lotes/alertas-vencimiento"),
-    ("GET", f"{API}/inventario/movimientos"),
-    ("GET", f"{API}/pesajes/animal/{{animal_id}}"),
-    ("GET", f"{API}/pesajes/calibracion"),
-    ("GET", f"{API}/pesajes/corral/{{corral_id}}/gmd"),
-    ("GET", f"{API}/pesajes/stream/live"),
-    ("GET", f"{API}/pesajes/stream/status"),
-    ("GET", f"{API}/reproduccion/destetes"),
-    ("GET", f"{API}/reproduccion/partos"),
-    ("GET", f"{API}/reproduccion/servicios"),
-    ("GET", f"{API}/sanidad/alertas-retiro"),
-    ("GET", f"{API}/sanidad/bioseguridad/ejecuciones"),
-    ("GET", f"{API}/sanidad/bioseguridad/protocolos"),
-    ("GET", f"{API}/sanidad/tratamientos"),
-    ("POST", f"{API}/alimentacion/raciones"),
-    ("POST", f"{API}/inventario/items"),
-    ("POST", f"{API}/inventario/movimientos"),
-    ("POST", f"{API}/pesajes/calibrar-aruco"),
-    ("POST", f"{API}/pesajes/camara-rtsp"),
-    ("POST", f"{API}/pesajes/capturar-en-vivo"),
-    ("POST", f"{API}/pesajes/manual"),
-    ("POST", f"{API}/pesajes/stream/config"),
-    ("POST", f"{API}/pesajes/vision"),
-    ("POST", f"{API}/reproduccion/destetes"),
-    ("POST", f"{API}/reproduccion/partos"),
-    ("POST", f"{API}/reproduccion/servicios"),
-    ("POST", f"{API}/sanidad/bioseguridad/ejecuciones"),
-    ("POST", f"{API}/sanidad/tratamientos"),
-    ("PUT", f"{API}/reproduccion/servicios/{{id}}"),
-}
-
 # FastAPI ≥0.14x guarda los routers incluidos como `_IncludedRouter`, así que
 # `app.routes` no los aplana: el inventario sale del esquema OpenAPI.
 RUTAS = pares_metodo_ruta(app.openapi())
@@ -116,15 +65,12 @@ def _casos_barrido():
     for metodo, ruta in RUTAS:
         if (metodo, ruta) in ALLOWLIST_PUBLICA:
             continue
-        marcas = [XFAIL_S1] if (metodo, ruta) in BRECHAS_S1_CONOCIDAS else []
-        yield pytest.param(metodo, ruta, marks=marcas, id=f"{metodo} {ruta}")
+        yield pytest.param(metodo, ruta, id=f"{metodo} {ruta}")
 
 
-def test_listas_s1_referencian_rutas_existentes():
+def test_allowlist_s1_referencia_rutas_existentes():
     existentes = set(RUTAS)
     assert not (ALLOWLIST_PUBLICA - existentes), f"Allowlist obsoleta: {ALLOWLIST_PUBLICA - existentes}"
-    assert not (BRECHAS_S1_CONOCIDAS - existentes), f"Brechas obsoletas: {BRECHAS_S1_CONOCIDAS - existentes}"
-    assert not (ALLOWLIST_PUBLICA & BRECHAS_S1_CONOCIDAS)
 
 
 @pytest.mark.parametrize("metodo,ruta", list(_casos_barrido()))
@@ -141,7 +87,10 @@ def test_s1_ruta_exige_autenticacion(client, db, entorno, metodo, ruta):
 # S1 · /animales/qr/{codigo}: pública con ficha reducida
 # ---------------------------------------------------------------------------
 CAMPOS_QR_VISIBLES = {"codigo_qr", "codigo_arete", "raza", "sexo", "fecha_nacimiento", "estado"}
-CAMPOS_QR_OCULTOS = {"id", "corral_codigo", "peso_actual_kg", "id_padre", "id_madre", "foto_url", "created_at"}
+CAMPOS_QR_OCULTOS = {
+    "id", "corral_codigo", "peso_actual_kg", "id_padre", "id_madre", "foto_url", "created_at",
+    "nombre_alias", "corral_id",
+}
 
 
 @pytest.fixture
@@ -161,7 +110,6 @@ def test_qr_publico_responde_sin_token(client, animal_qr):
     assert cuerpo["raza"] == animal_qr.raza
 
 
-@XFAIL_QR
 def test_qr_anonimo_devuelve_solo_ficha_reducida(client, animal_qr):
     resp = client.get(f"{API}/animales/qr/{animal_qr.codigo_qr}")
     assert resp.status_code == 200, resp.text
@@ -263,7 +211,9 @@ ACCIONES_ANONIMAS = MUTACIONES_RESTRINGIDAS + ["vision", "manual", "capturar-en-
 def _casos_anonimos():
     for accion in ACCIONES_ANONIMAS:
         yield pytest.param("production", accion, id=f"production-{accion}")
-        yield pytest.param("development", accion, marks=[XFAIL_S3], id=f"development-{accion}")
+        # Desde S1 el router corta con 401 antes de llegar al fallback anónimo de deps.py
+        # (que S3 elimina del código).
+        yield pytest.param("development", accion, id=f"development-{accion}")
 
 
 @pytest.mark.parametrize("env,accion", list(_casos_anonimos()))

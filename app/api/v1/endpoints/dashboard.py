@@ -1,11 +1,11 @@
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user_optional, get_db
+from app.api.deps import get_current_user, get_db
 from app.models.user import Usuario
 from app.schemas.dashboard import (
     DashboardAlertItem,
@@ -26,7 +26,7 @@ router = APIRouter()
 )
 async def get_dashboard_kpis(
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ) -> DashboardKPIsResponse:
     # Ejecutar métricas consolidadas y desglose por etapas en una sola consulta CTE
     query_kpis = text(
@@ -170,7 +170,7 @@ async def get_dashboard_kpis(
 async def get_recent_activity(
     limite: int = Query(10, ge=1, le=50, description="Cantidad máxima de actividades"),
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ) -> List[RecentActivityItem]:
     query_activity = text(
         """
@@ -313,7 +313,7 @@ async def get_recent_activity(
 )
 async def get_dashboard_alerts(
     db: AsyncSession = Depends(get_db),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ) -> List[DashboardAlertItem]:
     alerts: List[DashboardAlertItem] = []
 

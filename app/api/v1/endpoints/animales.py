@@ -1,6 +1,6 @@
 import uuid
 from decimal import Decimal
-from typing import List, Optional
+from typing import List, Optional, Union
 from urllib.parse import unquote, urlparse
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
@@ -8,13 +8,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.idempotency import lock_id_local
-from app.api.deps import get_current_user, get_db, require_roles
+from app.api.deps import get_current_user, get_current_user_optional, get_db, require_roles
 from app.models.animal import Animal
 from app.models.corral import Corral
 from app.models.user import Usuario
-from app.schemas.animal import AnimalCreate, AnimalResponse, AnimalUpdate
+from app.schemas.animal import AnimalCreate, AnimalFichaPublica, AnimalResponse, AnimalUpdate
 
+# `router` se registra con autenticación obligatoria en api.py; `router_publico` solo
+# contiene la consulta de trazabilidad por QR, que responde sin sesión con ficha reducida.
 router = APIRouter()
+router_publico = APIRouter()
 
 ESTADOS_INACTIVOS_CORRAL = ("vendido", "muerto", "descarte")
 
@@ -134,16 +137,20 @@ async def list_animales(
     return [AnimalResponse.model_validate(a) for a in animales]
 
 
-@router.get(
+@router_publico.get(
     "/qr/{codigo_qr:path}",
-    response_model=AnimalResponse,
+    response_model=Union[AnimalResponse, AnimalFichaPublica],
     summary="Consultar animal por código QR o arete",
-    description="Endpoint público de trazabilidad. Acepta el código directo o la URL completa del pasaporte (/trace/<codigo>).",
+    description=(
+        "Endpoint público de trazabilidad. Acepta el código directo o la URL completa del pasaporte "
+        "(/trace/<codigo>). Sin token válido devuelve la ficha reducida (6 campos); con token, la completa."
+    ),
 )
 async def get_animal_by_qr(
     codigo_qr: str,
     db: AsyncSession = Depends(get_db),
-) -> AnimalResponse:
+    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+) -> Union[AnimalResponse, AnimalFichaPublica]:
     clean_code = _extraer_codigo_qr(codigo_qr)
 
     # Búsqueda principal por código QR o arete (insensible a mayúsculas/minúsculas)
@@ -167,6 +174,8 @@ async def get_animal_by_qr(
             detail=f"No se encontró ningún animal registrado con el código '{clean_code}'.",
         )
 
+    if current_user is None:
+        return AnimalFichaPublica.model_validate(animal)
     return AnimalResponse.model_validate(animal)
 
 
