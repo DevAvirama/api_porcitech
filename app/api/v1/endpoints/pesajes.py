@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.errores import ErrorConCodigo
+from app.core.fechas import FechaCaptura
 from app.core.idempotency import lock_id_local
 from app.api.deps import (
     get_current_user,
@@ -565,7 +566,11 @@ async def estimar_peso_vision(
     modo_movil: bool = Form(False),
     persistir: bool = Form(True),
     id_local: Optional[uuid.UUID] = Form(None, description="UUID v4 del cliente para idempotencia (D1)"),
-    tiempo_captura: Optional[datetime] = Form(None, description="Hora de la captura en el dispositivo (ISO 8601 con zona)"),
+    tiempo_captura: Optional[FechaCaptura] = Form(
+        None,
+        description="Hora de la captura en el dispositivo (ISO 8601 con zona; sin zona = hora de la granja). "
+        "Más de 10 min en el futuro → 422 tiempo_captura_futuro.",
+    ),
     fuente_captura: Optional[str] = Form(None, description="'web_upload' | 'movil_n1' (por omisión según modo_movil)"),
     inclinacion_deg: Optional[float] = Form(None, ge=0.0, le=90.0, description="Inclinación del dispositivo (IMU), grados"),
     id_pesaje_bascula: Optional[uuid.UUID] = Form(None, description="Pesaje de báscula del mismo animal al que se enlaza la foto"),
