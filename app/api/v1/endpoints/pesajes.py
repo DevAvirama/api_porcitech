@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from app.core.errores import ErrorConCodigo
 from app.core.idempotency import lock_id_local
 from app.api.deps import (
     get_current_user,
@@ -52,6 +53,16 @@ from app.vision.pipeline import (
     detectar_marcador_aruco,
     ejecutar_inferencia_morfometrica_sync,
     guardar_calibracion_persistente,
+)
+from app.vision.contrato import (
+    FUENTE_CAMARA_RTSP,
+    FUENTE_DAHUA_EN_VIVO,
+    FUENTES_SUBIDA,
+    MetadatosInvalidos,
+    escala_es_medida,
+    fuente_por_defecto_subida,
+    parsear_metadatos_captura,
+    version_modelo,
 )
 from app.vision.rtsp_client import capturar_fotograma_v380_sync
 from app.vision.dahua_stream import dahua_stream_manager
@@ -114,7 +125,7 @@ async def _buscar_pesaje_por_id_local(db: AsyncSession, id_local: uuid.UUID) -> 
         if registro is not None:
             return registro
     # Anulado (o borrado sin marca antes de la Ola 2): el reintento no lo resucita.
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=MSG_PESAJE_ANULADO)
+    raise ErrorConCodigo(status.HTTP_404_NOT_FOUND, "pesaje_anulado", MSG_PESAJE_ANULADO)
 
 
 def _registrar_id_local(db: AsyncSession, id_local: Optional[uuid.UUID], registro: RegistroPeso) -> None:
@@ -153,6 +164,7 @@ async def _persistir_pesaje_vision(
     *,
     id_local: Optional[uuid.UUID] = None,
     tiempo_captura: Optional[datetime] = None,
+    captura: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """Inserta el pesaje de visión. Devuelve un dict, o el `RegistroPeso` previo si es un reintento."""
     if id_local is not None:
@@ -163,12 +175,11 @@ async def _persistir_pesaje_vision(
 
     peso = float(resultado["peso_estimado_kg"])
     if peso <= 0 or peso > PESO_MAXIMO_FISIOLOGICO_KG:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=(
-                f"Peso estimado fuera de rango fisiológico ({peso} kg). No se persistió. "
-                "Revise el factor de calibración pixels_per_cm o la altura de la cámara."
-            ),
+        raise ErrorConCodigo(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "peso_fuera_de_rango",
+            f"Peso estimado fuera de rango fisiológico ({peso} kg). No se persistió. "
+            "Revise el factor de calibración pixels_per_cm o la altura de la cámara.",
         )
 
     animal = await db.get(Animal, id_cerdo)
@@ -204,6 +215,7 @@ async def _persistir_pesaje_vision(
         observaciones=obs_ia,
         id_local=id_local,
         sync_status="synced",
+        **_columnas_d2(resultado, captura or {}),
     )
     db.add(registro)
     _registrar_id_local(db, id_local, registro)
@@ -214,22 +226,76 @@ async def _persistir_pesaje_vision(
     return {"id_registro": nuevo_id, "tiempo": tiempo, "peso_actual_kg": round(peso, 2)}
 
 
-async def _reintento_previo(
-    db: AsyncSession, id_local: Optional[uuid.UUID], fuente: str
+async def _comprobaciones_previas(
+    db: AsyncSession,
+    id_local: Optional[uuid.UUID],
+    fuente: str,
+    *,
+    id_cerdo: Optional[uuid.UUID] = None,
+    id_pesaje_bascula: Optional[uuid.UUID] = None,
 ) -> Optional[PesajeVisionResponse]:
-    """Resuelve un reintento ANTES de capturar o invocar YOLO (sin candado).
+    """Todo lo que se resuelve con la BD ANTES de capturar o invocar YOLO (sin candado).
 
-    Si el `id_local` ya existe devuelve la respuesta guardada; si fue anulado, 404.
-    Si es nuevo, cierra la transacción de lectura para no retenerla durante la inferencia;
-    la comprobación definitiva se repite con `lock_id_local` al persistir.
+    - `id_local` ya registrado: devuelve la respuesta guardada (`reintento: true`);
+      anulado: 404 `pesaje_anulado`.
+    - `id_pesaje_bascula`: debe ser un pesaje de báscula del mismo animal (422).
+    Si sigue adelante, cierra la transacción de lectura para no retenerla durante la
+    inferencia; la comprobación de `id_local` se repite con `lock_id_local` al persistir.
     """
-    if id_local is None:
-        return None
-    registro = await _buscar_pesaje_por_id_local(db, id_local)
-    if registro is not None:
-        return await _respuesta_vision_reintento(db, registro, fuente)
-    await db.rollback()
+    if id_local is not None:
+        registro = await _buscar_pesaje_por_id_local(db, id_local)
+        if registro is not None:
+            return await _respuesta_vision_reintento(db, registro, fuente)
+    if id_pesaje_bascula is not None:
+        await _validar_pesaje_bascula(db, id_pesaje_bascula, id_cerdo)
+    if id_local is not None or id_pesaje_bascula is not None:
+        await db.rollback()
     return None
+
+
+async def _validar_pesaje_bascula(
+    db: AsyncSession, id_pesaje_bascula: uuid.UUID, id_cerdo: Optional[uuid.UUID]
+) -> None:
+    """`id_pesaje_bascula` no puede ser FK (PK compuesta de la hipertabla): se valida aquí."""
+    res = await db.execute(
+        select(RegistroPeso)
+        .where(RegistroPeso.id_registro == id_pesaje_bascula, RegistroPeso.id_cerdo == id_cerdo)
+        .limit(1)
+    )
+    referencia = res.scalars().first()
+    if referencia is None or referencia.metodo not in ("manual", "bascula_digital"):
+        raise ErrorConCodigo(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "pesaje_bascula_invalido",
+            "id_pesaje_bascula debe ser un pesaje manual o de báscula del mismo animal.",
+        )
+
+
+def _metadatos_resultado(resultado: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "algoritmo_peso": resultado.get("algoritmo_peso") or "alomorfico_huxley",
+        "metodo_calibracion": resultado.get("metodo_calibracion") or "fabrica_cenital",
+        "angulo_vista": resultado.get("angulo_vista"),
+        "incertidumbre_kg": resultado.get("incertidumbre_kg"),
+    }
+
+
+def _columnas_d2(resultado: Dict[str, Any], captura: Dict[str, Any]) -> Dict[str, Any]:
+    """Columnas de D2 que se llenan en todo pesaje `vision_ai` nuevo."""
+    return {
+        **_metadatos_resultado(resultado),
+        "fuente_captura": captura.get("fuente_captura"),
+        "inclinacion_deg": captura.get("inclinacion_deg"),
+        "id_pesaje_bascula": captura.get("id_pesaje_bascula"),
+        "metadatos_captura": captura.get("metadatos_captura"),
+        "version_modelo": captura.get("version_modelo"),
+    }
+
+
+def _captura(request: Request, resultado: Dict[str, Any], fuente_captura: str, **extra: Any) -> Dict[str, Any]:
+    algoritmo = _metadatos_resultado(resultado)["algoritmo_peso"]
+    huellas = getattr(request.app.state, "huellas_modelo", None)
+    return {"fuente_captura": fuente_captura, "version_modelo": version_modelo(huellas, algoritmo), **extra}
 
 
 async def _respuesta_vision_reintento(db: AsyncSession, registro: RegistroPeso, fuente: str) -> PesajeVisionResponse:
@@ -252,25 +318,34 @@ async def _respuesta_vision_reintento(db: AsyncSession, registro: RegistroPeso, 
         id_registro_persistido=registro.id_registro,
         tiempo_registro=registro.tiempo,
         peso_actual_kg=float(peso_actual) if peso_actual is not None else None,
+        fuente_captura=registro.fuente_captura,
+        escala_medida=escala_es_medida(registro.metodo_calibracion, registro.fuente_captura),
+        incertidumbre_kg=registro.incertidumbre_kg,
+        version_modelo=registro.version_modelo,
         reintento=True,
         mensaje="Pesaje ya registrado con este id_local; no se repitió la inferencia.",
     )
 
 
 async def _responder_vision(
-    db: AsyncSession, resultado: Dict[str, Any], fuente: str, persistencia: Any
+    db: AsyncSession, resultado: Dict[str, Any], fuente: str, persistencia: Any, captura: Dict[str, Any]
 ) -> PesajeVisionResponse:
     if isinstance(persistencia, RegistroPeso):  # otra petición con el mismo id_local ganó la carrera
         return await _respuesta_vision_reintento(db, persistencia, fuente)
-    return _construir_respuesta_vision(resultado, fuente, persistencia)
+    return _construir_respuesta_vision(resultado, fuente, persistencia, captura)
 
 
 def _construir_respuesta_vision(
-    resultado: Dict[str, Any], fuente: str, persistencia: Optional[Dict[str, Any]]
+    resultado: Dict[str, Any],
+    fuente: str,
+    persistencia: Optional[Dict[str, Any]],
+    captura: Optional[Dict[str, Any]] = None,
 ) -> PesajeVisionResponse:
-    algoritmo = resultado.get("algoritmo_peso") or "alomorfico_huxley"
-    metodo_cal = resultado.get("metodo_calibracion") or "fabrica_cenital"
-    angulo_vista = resultado.get("angulo_vista")
+    captura = captura or {}
+    meta = _metadatos_resultado(resultado)
+    algoritmo = meta["algoritmo_peso"]
+    metodo_cal = meta["metodo_calibracion"]
+    angulo_vista = meta["angulo_vista"]
     return PesajeVisionResponse(
         detectado=True,
         fuente=fuente,
@@ -293,6 +368,11 @@ def _construir_respuesta_vision(
         id_registro_persistido=persistencia["id_registro"] if persistencia else None,
         tiempo_registro=persistencia["tiempo"] if persistencia else None,
         peso_actual_kg=persistencia["peso_actual_kg"] if persistencia else None,
+        fuente_captura=captura.get("fuente_captura"),
+        escala_medida=escala_es_medida(metodo_cal, captura.get("fuente_captura")),
+        motivo_rechazo=None,
+        incertidumbre_kg=meta["incertidumbre_kg"],
+        version_modelo=captura.get("version_modelo"),
         mensaje=f"Detección y estimación de peso exitosa ({angulo_vista or 'cenital'}).",
     )
 
@@ -475,6 +555,10 @@ async def estimar_peso_vision(
     persistir: bool = Form(True),
     id_local: Optional[uuid.UUID] = Form(None, description="UUID v4 del cliente para idempotencia (D1)"),
     tiempo_captura: Optional[datetime] = Form(None, description="Hora de la captura en el dispositivo (ISO 8601 con zona)"),
+    fuente_captura: Optional[str] = Form(None, description="'web_upload' | 'movil_n1' (por omisión según modo_movil)"),
+    inclinacion_deg: Optional[float] = Form(None, ge=0.0, le=90.0, description="Inclinación del dispositivo (IMU), grados"),
+    id_pesaje_bascula: Optional[uuid.UUID] = Form(None, description="Pesaje de báscula del mismo animal al que se enlaza la foto"),
+    metadatos_captura: Optional[str] = Form(None, description="Objeto JSON: focal_mm, focal_35mm_eq, ancho_px, alto_px, modelo…"),
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
@@ -482,9 +566,23 @@ async def estimar_peso_vision(
     if pixels_per_cm is not None and not (1.0 < pixels_per_cm <= 100.0):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="pixels_per_cm debe estar en (1, 100].")
 
+    fuente_captura = (fuente_captura or "").strip().lower() or fuente_por_defecto_subida(modo_movil)
+    if fuente_captura not in FUENTES_SUBIDA:
+        raise ErrorConCodigo(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "fuente_captura_invalida",
+            f"fuente_captura debe ser una de: {', '.join(sorted(FUENTES_SUBIDA))}.",
+        )
+    try:
+        metadatos = parsear_metadatos_captura(metadatos_captura)
+    except MetadatosInvalidos as exc:
+        raise ErrorConCodigo(status.HTTP_422_UNPROCESSABLE_ENTITY, "metadatos_captura_invalidos", str(exc))
+
     va_a_persistir = bool(persistir and id_cerdo)
     if va_a_persistir:
-        previa = await _reintento_previo(db, id_local, "archivo")
+        previa = await _comprobaciones_previas(
+            db, id_local, "archivo", id_cerdo=id_cerdo, id_pesaje_bascula=id_pesaje_bascula
+        )
         if previa is not None:
             return previa
 
@@ -504,13 +602,21 @@ async def estimar_peso_vision(
         modo_movil,
     )
 
+    captura = _captura(
+        request,
+        resultado,
+        fuente_captura,
+        inclinacion_deg=inclinacion_deg,
+        id_pesaje_bascula=id_pesaje_bascula,
+        metadatos_captura=metadatos,
+    )
     persistencia = None
     if va_a_persistir:
         persistencia = await _persistir_pesaje_vision(
-            db, id_cerdo, corral_id, resultado, id_local=id_local, tiempo_captura=tiempo_captura
+            db, id_cerdo, corral_id, resultado, id_local=id_local, tiempo_captura=tiempo_captura, captura=captura
         )
 
-    return await _responder_vision(db, resultado, "archivo", persistencia)
+    return await _responder_vision(db, resultado, "archivo", persistencia, captura)
 
 
 @router.post(
@@ -627,7 +733,7 @@ async def capturar_peso_en_vivo(
 ) -> PesajeVisionResponse:
 
     if payload.persistir:
-        previa = await _reintento_previo(db, payload.id_local, "dahua_en_vivo")
+        previa = await _comprobaciones_previas(db, payload.id_local, "dahua_en_vivo")
         if previa is not None:
             return previa
 
@@ -653,13 +759,14 @@ async def capturar_peso_en_vivo(
     except (ConnectionError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
+    captura = _captura(request, resultado, FUENTE_DAHUA_EN_VIVO)
     persistencia = None
     if payload.persistir:
         persistencia = await _persistir_pesaje_vision(
-            db, payload.id_cerdo, payload.corral_id, resultado, id_local=payload.id_local
+            db, payload.id_cerdo, payload.corral_id, resultado, id_local=payload.id_local, captura=captura
         )
 
-    return await _responder_vision(db, resultado, "dahua_en_vivo", persistencia)
+    return await _responder_vision(db, resultado, "dahua_en_vivo", persistencia, captura)
 
 
 @router.post(
@@ -685,7 +792,7 @@ async def estimar_peso_camara_rtsp(
     await _validar_camara(rtsp_url, es_url=True)
 
     if payload.persistir:
-        previa = await _reintento_previo(db, payload.id_local, "camara_rtsp")
+        previa = await _comprobaciones_previas(db, payload.id_local, "camara_rtsp")
         if previa is not None:
             return previa
 
@@ -713,13 +820,14 @@ async def estimar_peso_camara_rtsp(
         payload.tamano_marcador_cm,
     )
 
+    captura = _captura(request, resultado, FUENTE_CAMARA_RTSP)
     persistencia = None
     if payload.persistir:
         persistencia = await _persistir_pesaje_vision(
-            db, payload.id_cerdo, payload.corral_id, resultado, id_local=payload.id_local
+            db, payload.id_cerdo, payload.corral_id, resultado, id_local=payload.id_local, captura=captura
         )
 
-    return await _responder_vision(db, resultado, "camara_rtsp", persistencia)
+    return await _responder_vision(db, resultado, "camara_rtsp", persistencia, captura)
 
 
 @router.delete(

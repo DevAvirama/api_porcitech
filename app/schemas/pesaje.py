@@ -115,6 +115,18 @@ class PesajeVisionResponse(BaseModel):
     tiempo_registro: Optional[datetime] = None
     peso_actual_kg: Optional[float] = None
     reintento: bool = Field(False, description="True si el id_local ya estaba registrado: se devuelve el pesaje guardado sin repetir la inferencia")
+    fuente_captura: Optional[str] = Field(
+        None, description="'dahua_en_vivo' | 'camara_rtsp' | 'web_upload' | 'movil_n1'"
+    )
+    escala_medida: bool = Field(
+        False,
+        description="True si la escala cm/px se midió en esta captura (ArUco) o es la calibración ArUco de la cámara fija",
+    )
+    motivo_rechazo: Optional[str] = Field(
+        None, description="Código del motivo si la captura no es utilizable (p. ej. 'escala_no_determinable', V2)"
+    )
+    incertidumbre_kg: Optional[float] = Field(None, description="Incertidumbre del peso estimado (null hasta E4)")
+    version_modelo: Optional[str] = Field(None, description="Huella de los pesos que produjeron el peso (yolo-<sha8>+xgb-<sha8>|huxley)")
     mensaje: Optional[str] = None
 
     @model_validator(mode="after")

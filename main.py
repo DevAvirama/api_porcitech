@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from slowapi.errors import RateLimitExceeded
 
 from app.core.config import es_produccion, settings
+from app.core.errores import ErrorConCodigo, manejar_error_con_codigo
 from app.core.lifespan import lifespan
 from app.core.rate_limit import limiter, manejar_limite_excedido
 from app.api.deps import get_db
@@ -42,6 +43,8 @@ app = FastAPI(
 # Límite de intentos en login y recuperación de contraseña (S8/M-13).
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, manejar_limite_excedido)
+# Errores con `codigo` estable para web/móvil (Ola 2): {"detail": texto, "codigo": id}.
+app.add_exception_handler(ErrorConCodigo, manejar_error_con_codigo)
 
 # CORS (S8/M-14): solo orígenes explícitos; la regex es opcional (producción la limita a
 # sus subdominios) y los métodos/cabeceras se reducen a los que usa el cliente web.
