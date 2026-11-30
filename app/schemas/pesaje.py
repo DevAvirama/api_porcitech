@@ -32,6 +32,7 @@ class PesajeCamaraRTSPRequest(BaseModel):
     tamano_marcador_cm: float = Field(10.0, gt=1.0, le=100.0)
     validar_bordes: bool = False
     persistir: bool = True
+    id_local: Optional[UUID] = Field(None, description="UUID v4 del cliente para idempotencia (D1)")
 
     @model_validator(mode="before")
     @classmethod
@@ -50,6 +51,7 @@ class PesajeCapturaEnVivoRequest(BaseModel):
     validar_bordes: bool = False
     channel: Optional[int] = Field(1, ge=1, le=2)
     subtype: Optional[int] = Field(0, ge=0, le=1)
+    id_local: Optional[UUID] = Field(None, description="UUID v4 del cliente para idempotencia (D1)")
 
 
 class DahuaStreamConfigRequest(BaseModel):
@@ -112,6 +114,7 @@ class PesajeVisionResponse(BaseModel):
     id_registro_persistido: Optional[UUID] = None
     tiempo_registro: Optional[datetime] = None
     peso_actual_kg: Optional[float] = None
+    reintento: bool = Field(False, description="True si el id_local ya estaba registrado: se devuelve el pesaje guardado sin repetir la inferencia")
     mensaje: Optional[str] = None
 
     @model_validator(mode="after")
@@ -182,6 +185,7 @@ class PesajeResponse(BaseModel):
     cerdo_alias: Optional[str] = None
     cerdo_arete: Optional[str] = None
     corral_codigo: Optional[str] = None
+    reintento: bool = Field(False, description="True si el id_local ya estaba registrado (no se creó un pesaje nuevo)")
 
     model_config = ConfigDict(from_attributes=True)
 

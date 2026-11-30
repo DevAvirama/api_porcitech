@@ -10,6 +10,7 @@ import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, desc, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -26,7 +27,7 @@ from app.core.ia_executor import IANoDisponible, ejecutor_captura, ejecutor_ia
 from app.core.security import STREAM_TICKET_TTL_SECONDS, create_stream_ticket
 from app.models.animal import Animal
 from app.models.corral import Corral
-from app.models.pesaje import RegistroPeso
+from app.models.pesaje import RegistroPeso, RegistroPesoIdempotencia
 from app.models.user import Usuario
 from app.schemas.pesaje import (
     CalibracionArUcoResponse,
@@ -81,12 +82,85 @@ def _obtener_modelo(request: Request) -> Any:
     return model
 
 
+# ---------------------------------------------------------------------------
+# Idempotencia de pesajes por `id_local` (D1). La hipertabla no admite un índice
+# único sobre `id_local`, así que la unicidad global vive en la tabla normal
+# `registro_pesos_idempotencia` (PK `id_local`), que además marca los anulados.
+# ---------------------------------------------------------------------------
+MSG_PESAJE_ANULADO = (
+    "El pesaje con este id_local fue anulado; el reintento no lo vuelve a registrar."
+)
+
+
+async def _buscar_pesaje_por_id_local(db: AsyncSession, id_local: uuid.UUID) -> Optional[RegistroPeso]:
+    """Devuelve el pesaje ya registrado con `id_local`, `None` si es nuevo, o 404 si se anuló."""
+    res = await db.execute(
+        select(RegistroPesoIdempotencia).where(RegistroPesoIdempotencia.id_local == id_local).limit(1)
+    )
+    idem = res.scalars().first()
+    if idem is None:
+        return None
+    if idem.anulado_en is None:
+        res = await db.execute(
+            select(RegistroPeso)
+            .where(
+                RegistroPeso.tiempo == idem.tiempo,
+                RegistroPeso.id_registro == idem.id_registro,
+                RegistroPeso.id_cerdo == idem.id_cerdo,
+            )
+            .limit(1)
+        )
+        registro = res.scalars().first()
+        if registro is not None:
+            return registro
+    # Anulado (o borrado sin marca antes de la Ola 2): el reintento no lo resucita.
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=MSG_PESAJE_ANULADO)
+
+
+def _registrar_id_local(db: AsyncSession, id_local: Optional[uuid.UUID], registro: RegistroPeso) -> None:
+    if id_local is None:
+        return
+    db.add(
+        RegistroPesoIdempotencia(
+            id_local=id_local,
+            id_registro=registro.id_registro,
+            tiempo=registro.tiempo,
+            id_cerdo=registro.id_cerdo,
+        )
+    )
+
+
+async def _commit_idempotente(db: AsyncSession, id_local: Optional[uuid.UUID]) -> Optional[RegistroPeso]:
+    """Confirma la inserción. Si otra petición ganó la PK de `id_local`, devuelve su pesaje."""
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        if id_local is None:
+            raise
+        existente = await _buscar_pesaje_por_id_local(db, id_local)
+        if existente is None:
+            raise
+        return existente
+    return None
+
+
 async def _persistir_pesaje_vision(
     db: AsyncSession,
     id_cerdo: uuid.UUID,
     corral_id: Optional[uuid.UUID],
     resultado: Dict[str, Any],
-) -> Dict[str, Any]:
+    *,
+    id_local: Optional[uuid.UUID] = None,
+    tiempo_captura: Optional[datetime] = None,
+) -> Any:
+    """Inserta el pesaje de visión. Devuelve un dict, o el `RegistroPeso` previo si es un reintento."""
+    if id_local is not None:
+        await lock_id_local(db, id_local)
+        existente = await _buscar_pesaje_por_id_local(db, id_local)
+        if existente is not None:
+            return existente
+
     peso = float(resultado["peso_estimado_kg"])
     if peso <= 0 or peso > PESO_MAXIMO_FISIOLOGICO_KG:
         raise HTTPException(
@@ -106,7 +180,7 @@ async def _persistir_pesaje_vision(
     if not corral or corral.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No se encontró el corral con ID {target_corral_id}.")
 
-    tiempo = datetime.now(timezone.utc)
+    tiempo = tiempo_captura or datetime.now(timezone.utc)
     nuevo_id = uuid.uuid4()
     ppc_usado = resultado.get("pixels_per_cm_utilizado")
     obs_ia = "Pesaje automático por cámara cenital"
@@ -115,26 +189,80 @@ async def _persistir_pesaje_vision(
     if resultado.get("aruco_detectado"):
         obs_ia += " · Escala calibrada en vivo"
 
-    db.add(
-        RegistroPeso(
-            tiempo=tiempo,
-            id_registro=nuevo_id,
-            id_cerdo=id_cerdo,
-            corral_id=target_corral_id,
-            peso_kg=peso,
-            metodo="vision_ai",
-            confianza_ia=resultado["confianza"],
-            area_cm2=resultado["area_cm2"],
-            largo_cm=resultado["largo_cm"],
-            ancho_cm=resultado["ancho_cm"],
-            bbox=resultado["bbox"],
-            observaciones=obs_ia,
-            sync_status="synced",
-        )
+    registro = RegistroPeso(
+        tiempo=tiempo,
+        id_registro=nuevo_id,
+        id_cerdo=id_cerdo,
+        corral_id=target_corral_id,
+        peso_kg=peso,
+        metodo="vision_ai",
+        confianza_ia=resultado["confianza"],
+        area_cm2=resultado["area_cm2"],
+        largo_cm=resultado["largo_cm"],
+        ancho_cm=resultado["ancho_cm"],
+        bbox=resultado["bbox"],
+        observaciones=obs_ia,
+        id_local=id_local,
+        sync_status="synced",
     )
+    db.add(registro)
+    _registrar_id_local(db, id_local, registro)
     animal.peso_actual_kg = Decimal(str(round(peso, 2)))
-    await db.commit()
+    existente = await _commit_idempotente(db, id_local)
+    if existente is not None:
+        return existente
     return {"id_registro": nuevo_id, "tiempo": tiempo, "peso_actual_kg": round(peso, 2)}
+
+
+async def _reintento_previo(
+    db: AsyncSession, id_local: Optional[uuid.UUID], fuente: str
+) -> Optional[PesajeVisionResponse]:
+    """Resuelve un reintento ANTES de capturar o invocar YOLO (sin candado).
+
+    Si el `id_local` ya existe devuelve la respuesta guardada; si fue anulado, 404.
+    Si es nuevo, cierra la transacción de lectura para no retenerla durante la inferencia;
+    la comprobación definitiva se repite con `lock_id_local` al persistir.
+    """
+    if id_local is None:
+        return None
+    registro = await _buscar_pesaje_por_id_local(db, id_local)
+    if registro is not None:
+        return await _respuesta_vision_reintento(db, registro, fuente)
+    await db.rollback()
+    return None
+
+
+async def _respuesta_vision_reintento(db: AsyncSession, registro: RegistroPeso, fuente: str) -> PesajeVisionResponse:
+    animal = await db.get(Animal, registro.id_cerdo)
+    peso_actual = animal.peso_actual_kg if animal is not None else None
+    return PesajeVisionResponse(
+        detectado=True,
+        fuente=fuente,
+        peso_estimado_kg=float(registro.peso_kg),
+        algoritmo_peso=registro.algoritmo_peso,
+        metodo_calibracion=registro.metodo_calibracion,
+        angulo_vista=registro.angulo_vista,
+        confianza=float(registro.confianza_ia or 0.0),
+        area_cm2=float(registro.area_cm2 or 0.0),
+        largo_cm=float(registro.largo_cm or 0.0),
+        ancho_cm=float(registro.ancho_cm or 0.0),
+        bbox=registro.bbox,
+        imagen_anotada_base64=None,
+        persistido=True,
+        id_registro_persistido=registro.id_registro,
+        tiempo_registro=registro.tiempo,
+        peso_actual_kg=float(peso_actual) if peso_actual is not None else None,
+        reintento=True,
+        mensaje="Pesaje ya registrado con este id_local; no se repitió la inferencia.",
+    )
+
+
+async def _responder_vision(
+    db: AsyncSession, resultado: Dict[str, Any], fuente: str, persistencia: Any
+) -> PesajeVisionResponse:
+    if isinstance(persistencia, RegistroPeso):  # otra petición con el mismo id_local ganó la carrera
+        return await _respuesta_vision_reintento(db, persistencia, fuente)
+    return _construir_respuesta_vision(resultado, fuente, persistencia)
 
 
 def _construir_respuesta_vision(
@@ -345,12 +473,20 @@ async def estimar_peso_vision(
     angulo_vista: str = Form("auto"),
     modo_movil: bool = Form(False),
     persistir: bool = Form(True),
+    id_local: Optional[uuid.UUID] = Form(None, description="UUID v4 del cliente para idempotencia (D1)"),
+    tiempo_captura: Optional[datetime] = Form(None, description="Hora de la captura en el dispositivo (ISO 8601 con zona)"),
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
     if pixels_per_cm is not None and not (1.0 < pixels_per_cm <= 100.0):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="pixels_per_cm debe estar en (1, 100].")
+
+    va_a_persistir = bool(persistir and id_cerdo)
+    if va_a_persistir:
+        previa = await _reintento_previo(db, id_local, "archivo")
+        if previa is not None:
+            return previa
 
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
@@ -369,10 +505,12 @@ async def estimar_peso_vision(
     )
 
     persistencia = None
-    if persistir and id_cerdo:
-        persistencia = await _persistir_pesaje_vision(db, id_cerdo, corral_id, resultado)
+    if va_a_persistir:
+        persistencia = await _persistir_pesaje_vision(
+            db, id_cerdo, corral_id, resultado, id_local=id_local, tiempo_captura=tiempo_captura
+        )
 
-    return _construir_respuesta_vision(resultado, "archivo", persistencia)
+    return await _responder_vision(db, resultado, "archivo", persistencia)
 
 
 @router.post(
@@ -488,6 +626,11 @@ async def capturar_peso_en_vivo(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
+    if payload.persistir:
+        previa = await _reintento_previo(db, payload.id_local, "dahua_en_vivo")
+        if previa is not None:
+            return previa
+
     model = _obtener_modelo(request)
 
     if payload.channel or payload.subtype is not None:
@@ -512,9 +655,11 @@ async def capturar_peso_en_vivo(
 
     persistencia = None
     if payload.persistir:
-        persistencia = await _persistir_pesaje_vision(db, payload.id_cerdo, payload.corral_id, resultado)
+        persistencia = await _persistir_pesaje_vision(
+            db, payload.id_cerdo, payload.corral_id, resultado, id_local=payload.id_local
+        )
 
-    return _construir_respuesta_vision(resultado, "dahua_en_vivo", persistencia)
+    return await _responder_vision(db, resultado, "dahua_en_vivo", persistencia)
 
 
 @router.post(
@@ -538,6 +683,11 @@ async def estimar_peso_camara_rtsp(
             detail="No está configurada DAHUA_RTSP_URL en el servidor.",
         )
     await _validar_camara(rtsp_url, es_url=True)
+
+    if payload.persistir:
+        previa = await _reintento_previo(db, payload.id_local, "camara_rtsp")
+        if previa is not None:
+            return previa
 
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
@@ -565,9 +715,11 @@ async def estimar_peso_camara_rtsp(
 
     persistencia = None
     if payload.persistir:
-        persistencia = await _persistir_pesaje_vision(db, payload.id_cerdo, payload.corral_id, resultado)
+        persistencia = await _persistir_pesaje_vision(
+            db, payload.id_cerdo, payload.corral_id, resultado, id_local=payload.id_local
+        )
 
-    return _construir_respuesta_vision(resultado, "camara_rtsp", persistencia)
+    return await _responder_vision(db, resultado, "camara_rtsp", persistencia)
 
 
 @router.delete(
@@ -588,6 +740,28 @@ async def delete_pesaje(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No existe el pesaje {id_registro}.")
 
     id_cerdo = pesaje.id_cerdo
+    if pesaje.id_local is not None:
+        # D1: marcar el id_local como anulado para que un reintento tardío no lo recree.
+        # Solo si apunta a ESTE pesaje (bases previas pueden tener id_local repetidos).
+        idem_res = await db.execute(
+            select(RegistroPesoIdempotencia)
+            .where(RegistroPesoIdempotencia.id_local == pesaje.id_local)
+            .limit(1)
+        )
+        idem = idem_res.scalars().first()
+        if idem is None:
+            db.add(
+                RegistroPesoIdempotencia(
+                    id_local=pesaje.id_local,
+                    id_registro=pesaje.id_registro,
+                    tiempo=pesaje.tiempo,
+                    id_cerdo=pesaje.id_cerdo,
+                    anulado_en=datetime.now(timezone.utc),
+                )
+            )
+        elif idem.id_registro == pesaje.id_registro and idem.anulado_en is None:
+            idem.anulado_en = datetime.now(timezone.utc)
+
     await db.execute(
         delete(RegistroPeso).where(
             RegistroPeso.id_registro == id_registro,
@@ -632,33 +806,9 @@ async def create_pesaje_manual(
 
     if pesaje_in.id_local:
         await lock_id_local(db, pesaje_in.id_local)
-        idem_res = await db.execute(
-            select(RegistroPeso).where(RegistroPeso.id_local == pesaje_in.id_local).limit(1)
-        )
-        existing_peso = idem_res.scalar_one_or_none()
-        if existing_peso:
-            animal_ex = await db.get(Animal, existing_peso.id_cerdo)
-            corral_ex = await db.get(Corral, existing_peso.corral_id)
-            return PesajeResponse(
-                id_registro=existing_peso.id_registro,
-                tiempo=existing_peso.tiempo,
-                id_cerdo=existing_peso.id_cerdo,
-                corral_id=existing_peso.corral_id,
-                peso_kg=float(existing_peso.peso_kg),
-                metodo=existing_peso.metodo,
-                confianza_ia=float(existing_peso.confianza_ia) if existing_peso.confianza_ia is not None else None,
-                area_cm2=float(existing_peso.area_cm2) if existing_peso.area_cm2 is not None else None,
-                largo_cm=float(existing_peso.largo_cm) if existing_peso.largo_cm is not None else None,
-                ancho_cm=float(existing_peso.ancho_cm) if existing_peso.ancho_cm is not None else None,
-                bbox=existing_peso.bbox,
-                foto_evidencia_url=existing_peso.foto_evidencia_url,
-                observaciones=existing_peso.observaciones,
-                sync_status=existing_peso.sync_status,
-                created_at=existing_peso.created_at,
-                cerdo_alias=animal_ex.nombre_alias if animal_ex else None,
-                cerdo_arete=animal_ex.codigo_arete if animal_ex else None,
-                corral_codigo=corral_ex.codigo if corral_ex else None,
-            )
+        existente = await _buscar_pesaje_por_id_local(db, pesaje_in.id_local)
+        if existente is not None:
+            return await _respuesta_manual_reintento(db, existente)
 
     # 1. Validar existencia del animal
     animal = await db.get(Animal, pesaje_in.id_cerdo)
@@ -699,11 +849,14 @@ async def create_pesaje_manual(
         sync_status="synced",
     )
     db.add(nuevo_registro)
+    _registrar_id_local(db, pesaje_in.id_local, nuevo_registro)
 
     # 4. Actualización en tabla animales
     animal.peso_actual_kg = Decimal(str(round(pesaje_in.peso_kg, 2)))
 
-    await db.commit()
+    existente = await _commit_idempotente(db, pesaje_in.id_local)
+    if existente is not None:
+        return await _respuesta_manual_reintento(db, existente)
 
     return PesajeResponse(
         id_registro=nuevo_id,
@@ -724,6 +877,32 @@ async def create_pesaje_manual(
         cerdo_alias=animal.nombre_alias,
         cerdo_arete=animal.codigo_arete,
         corral_codigo=corral.codigo,
+    )
+
+
+async def _respuesta_manual_reintento(db: AsyncSession, registro: RegistroPeso) -> PesajeResponse:
+    animal = await db.get(Animal, registro.id_cerdo)
+    corral = await db.get(Corral, registro.corral_id)
+    return PesajeResponse(
+        id_registro=registro.id_registro,
+        tiempo=registro.tiempo,
+        id_cerdo=registro.id_cerdo,
+        corral_id=registro.corral_id,
+        peso_kg=float(registro.peso_kg),
+        metodo="vision_ai" if registro.metodo == "ia_vision" else registro.metodo,
+        confianza_ia=float(registro.confianza_ia) if registro.confianza_ia is not None else None,
+        area_cm2=float(registro.area_cm2) if registro.area_cm2 is not None else None,
+        largo_cm=float(registro.largo_cm) if registro.largo_cm is not None else None,
+        ancho_cm=float(registro.ancho_cm) if registro.ancho_cm is not None else None,
+        bbox=registro.bbox,
+        foto_evidencia_url=registro.foto_evidencia_url,
+        observaciones=registro.observaciones,
+        sync_status=registro.sync_status,
+        created_at=registro.created_at or registro.tiempo,
+        cerdo_alias=animal.nombre_alias if animal else None,
+        cerdo_arete=animal.codigo_arete if animal else None,
+        corral_codigo=corral.codigo if corral else None,
+        reintento=True,
     )
 
 
