@@ -1,4 +1,4 @@
-# Operación: respaldos, calibración de la cámara e inventario de tokens
+# Operación: respaldos, calibración de la cámara, migraciones e inventario de tokens
 
 Scripts para la VM de producción (Linux, `docker compose -f docker-compose.prod.yml`).
 Trabajan sobre los contenedores por nombre, igual en `docker-compose.prod.yml` y en
@@ -150,6 +150,132 @@ Solo tras restaurar con el script **y** revisar los datos:
    `inventario_tokens.sh` que ninguna cuenta conserva un hash de semilla.
 6. Conservar `porcitech_db_anterior_<fecha>` hasta confirmar que todo funciona; después,
    `dropdb`.
+
+## Despliegue de la Ola 2 (migración de `registro_pesos`)
+
+La migración va dentro de `scripts/init.sql`, que `scripts/init_db.py` ejecuta en cada arranque
+de `porcitech-api` **antes** de levantar uvicorn: si falla, el contenedor se detiene sin servir
+peticiones. Es una migración *expand* (solo agrega) e idempotente:
+
+- 9 columnas nulables en `registro_pesos` (`metodo_calibracion`, `algoritmo_peso`,
+  `fuente_captura`, `angulo_vista`, `inclinacion_deg`, `incertidumbre_kg`, `version_modelo`,
+  `id_pesaje_bascula`, `metadatos_captura`) con `ADD COLUMN IF NOT EXISTS`, sin `DEFAULT`: es un
+  cambio solo de metadatos, no reescribe *chunks*; más el índice parcial
+  `idx_registro_pesos_pesaje_bascula`.
+- `UPDATE registro_pesos SET metodo = 'vision_ai' WHERE metodo = 'ia_vision'` (el valor sale del
+  enum en la Ola 5).
+- Tabla `registro_pesos_idempotencia` (PK `id_local`), creada y rellenada **solo si no existe**.
+  Si hay `id_local` repetidos se indexa el pesaje más antiguo. El `NOTICE` con el número de
+  duplicados **no aparece en los logs** (asyncpg no los imprime): por eso se cuenta antes.
+
+La API anterior sigue funcionando sobre la base migrada (ignora las columnas nuevas), así que el
+orden es: respaldo → desplegar → verificar.
+
+### 1. Antes de desplegar
+
+```bash
+porcitech-backend/deploy/respaldo_bd.sh          # obligatorio: único camino de vuelta para los datos
+docker exec -i porcitech-db psql -X -U postgres -d porcitech_db <<'SQL'
+SELECT count(*) AS pesajes,
+       count(*) FILTER (WHERE metodo = 'ia_vision') AS ia_vision,
+       count(id_local) AS con_id_local,
+       count(id_local) - count(DISTINCT id_local) AS id_local_repetidos
+FROM registro_pesos;
+SELECT count(*) AS animales_peso_desfasado
+FROM animales a
+JOIN LATERAL (SELECT peso_kg FROM registro_pesos r WHERE r.id_cerdo = a.id
+              ORDER BY tiempo DESC, created_at DESC LIMIT 1) u ON true
+WHERE a.deleted_at IS NULL AND a.peso_actual_kg IS DISTINCT FROM round(u.peso_kg::numeric, 2);
+SQL
+```
+
+Anotar los números. `id_local_repetidos > 0` no impide desplegar (se conserva el más antiguo),
+pero conviene revisar esos pesajes después. `animales_peso_desfasado` son animales cuyo
+`peso_actual_kg` no coincide con su pesaje más reciente (A-11): la API nueva lo corrige en el
+siguiente pesaje o borrado de cada animal (ver paso 4 para hacerlo de una vez).
+
+`ZONA_HORARIA_GRANJA` vale `America/Bogota` por defecto; solo hay que agregarla al
+`environment:` del servicio `api` en los compose si la granja está en otra zona.
+
+### 2. Desplegar
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --build api
+docker compose -f docker-compose.prod.yml logs --tail 80 api   # "[✓] Inicialización completada exitosamente"
+docker exec porcitech-api curl -s http://127.0.0.1:8000/health
+```
+
+Si los logs muestran `[-] Error al ejecutar DDL`, la API no arrancó. Revisar el error y el
+estado con las consultas del paso 3 antes de reintentar; como todo el script es idempotente,
+tras corregir la causa el siguiente arranque completa lo que faltara. Si hay que servir ya,
+volver a la imagen anterior (paso 5).
+
+### 3. Verificar
+
+```bash
+docker exec -i porcitech-db psql -X -U postgres -d porcitech_db <<'SQL'
+SELECT count(*) AS columnas_d2 FROM information_schema.columns
+ WHERE table_name = 'registro_pesos' AND column_name IN ('metodo_calibracion','algoritmo_peso',
+   'fuente_captura','angulo_vista','inclinacion_deg','incertidumbre_kg','version_modelo',
+   'id_pesaje_bascula','metadatos_captura');                                  -- 9
+SELECT count(*) FILTER (WHERE metodo = 'ia_vision') AS ia_vision FROM registro_pesos;  -- 0
+SELECT (SELECT count(*) FROM registro_pesos_idempotencia) AS indexados,
+       (SELECT count(DISTINCT id_local) FROM registro_pesos) AS id_local_distintos;      -- iguales recién migrado
+SQL
+```
+
+Con una sesión válida (por ejemplo, desde el navegador o con un token de `/auth/login`):
+
+```bash
+curl -s -H "Authorization: Bearer <token>" https://<dominio>/api/v1/pesajes/limites
+# {"peso_min_kg":0.5,"peso_max_kg":500.0,"margen_futuro_captura_min":10,"zona_horaria_granja":"America/Bogota"}
+```
+
+Prueba funcional mínima: registrar un pesaje manual de un animal de prueba y comprobar que su
+`peso_actual_kg` es el del pesaje más reciente por fecha; borrarlo y comprobar que vuelve al
+anterior. Vigilar en los logs los avisos `Fecha sin zona horaria` y `corral_id enviado …
+distinto`: indican qué cliente sigue enviando fechas sin zona o un corral desactualizado
+(se corrige en la Ola 4).
+
+### 4. (Opcional) Sincronizar `peso_actual_kg` existente
+
+Solo si el paso 1 mostró animales desfasados y se quiere corregirlos ya. No toca a los animales
+sin pesajes (conservan el peso inicial de su ficha):
+
+```bash
+docker exec -i porcitech-db psql -X -U postgres -d porcitech_db <<'SQL'
+BEGIN;
+UPDATE animales a SET peso_actual_kg = round(u.peso_kg::numeric, 2), updated_at = now()
+FROM (SELECT DISTINCT ON (id_cerdo) id_cerdo, peso_kg FROM registro_pesos
+      ORDER BY id_cerdo, tiempo DESC, created_at DESC) u
+WHERE u.id_cerdo = a.id AND a.deleted_at IS NULL
+  AND a.peso_actual_kg IS DISTINCT FROM round(u.peso_kg::numeric, 2);
+-- Revisar el número de filas; COMMIT si coincide con el conteo del paso 1, si no ROLLBACK.
+COMMIT;
+SQL
+```
+
+### 5. Volver atrás
+
+La migración no se deshace: la imagen anterior funciona con las columnas y la tabla nuevas.
+Basta con desplegar la imagen o el commit anterior de `porcitech-api`. Dos efectos a tener en
+cuenta mientras corra la versión anterior:
+
+- No escribe en `registro_pesos_idempotencia`. Al volver a la Ola 2, completar la tabla con los
+  `id_local` nuevos:
+
+  ```sql
+  INSERT INTO registro_pesos_idempotencia (id_local, id_registro, tiempo, id_cerdo, created_at)
+  SELECT DISTINCT ON (id_local) id_local, id_registro, tiempo, id_cerdo, created_at
+  FROM registro_pesos WHERE id_local IS NOT NULL
+  ORDER BY id_local, created_at, tiempo
+  ON CONFLICT (id_local) DO NOTHING;
+  ```
+- Vuelve a fijar `peso_actual_kg` con el último pesaje recibido y deja `0` al borrar el único
+  pesaje; el paso 4 lo corrige después.
+
+Restaurar el respaldo solo si se perdieron datos, siguiendo "Reemplazar producción por una base
+restaurada".
 
 ## Inventario de tokens y credenciales
 
