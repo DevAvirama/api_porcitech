@@ -1,0 +1,59 @@
+name: pytest
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: pytest-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Igual que el Dockerfile de producción. Sin .env en CI: ENVIRONMENT queda en
+      # su valor por defecto ("production"); SECRET_KEY propio evita el aviso de clave
+      # de ejemplo. Las pruebas no usan PostgreSQL, best.pt ni RTSP.
+      SECRET_KEY: ci-solo-pruebas-no-usar-en-produccion
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      YOLO_CONFIG_DIR: /tmp/Ultralytics
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            constraints.txt
+
+      # Mismos pasos que el Dockerfile: torch CPU primero (evita ~3 GB de CUDA),
+      # luego dependencias y, al final, opencv-python-headless en lugar de
+      # opencv-python (que arrastra ultralytics). Versiones fijadas por constraints.txt.
+      # PyPI va como índice extra: el índice CPU no replica todas las versiones de las
+      # dependencias de torch (p. ej. filelock); la rueda +cpu sigue teniendo prioridad.
+      - name: Instalar dependencias
+        run: |
+          python -m pip install -c constraints.txt torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          python -m pip install -r requirements-dev.txt -c constraints.txt
+          python -m pip uninstall -y opencv-python opencv-python-headless
+          python -m pip install --no-deps -c constraints.txt opencv-python-headless
+          python -m pip freeze > pip-freeze.txt
+
+      - name: pytest
+        run: python -m pytest -q -rxX
+
+      - name: Publicar pip freeze
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pip-freeze-py3.11
+          path: pip-freeze.txt
