@@ -13,7 +13,6 @@ import numpy as np
 from app.core.config import settings
 from app.vision.pipeline import (
     DEFAULT_PIXELS_PER_CM_AT_1280,
-    DEFAULT_REF_WIDTH,
     FACTOR_OCUPACION_DORSAL,
     MIN_AREA_PIXELES,
     _estimar_peso_hibrido,
@@ -21,6 +20,7 @@ from app.vision.pipeline import (
     calcular_momentos_hu,
     cargar_calibracion_persistente,
     ejecutar_inferencia_morfometrica_sync,
+    ppc_para_ancho,
     predict_yolo_safe,
 )
 from app.vision.rtsp_client import abrir_captura_rtsp, mask_rtsp_url
@@ -351,8 +351,7 @@ class DahuaStreamManager:
         Ejecuta predicción YOLO thread-safe + XGBoost/Alometría en tiempo real y pinta HUD.
         """
         alto_orig, ancho_orig = frame.shape[:2]
-        factor_resolucion = ancho_orig / float(DEFAULT_REF_WIDTH)
-        pixels_per_cm_efectivo = self._effective_base_ppc() * factor_resolucion
+        pixels_per_cm_efectivo = ppc_para_ancho(self._effective_base_ppc(), ancho_orig)
 
         resultados = predict_yolo_safe(self.yolo_model, frame, conf=0.35, imgsz=640)
 

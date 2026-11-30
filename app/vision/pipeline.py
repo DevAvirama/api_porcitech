@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import warnings
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -213,8 +214,8 @@ def decodificar_bytes_imagen_sync(
     Decodifica un JPEG/PNG a BGR con rotación EXIF y lado mayor <= `max_lado` (S6/A-08).
 
     Las dimensiones se leen de la cabecera y se rechazan (>40 MP) antes de descomprimir.
-    El pipeline normaliza la escala por el lado mayor de la imagen, así que reducirla no
-    cambia las medidas en cm (solo su resolución).
+    Con ArUco la escala se mide en la propia imagen y las escalas base 1280 se convierten
+    por el ancho (V1), así que reducirla no cambia las medidas en cm (solo su resolución).
     """
     formato = detectar_formato_imagen(file_bytes)
     try:
@@ -320,6 +321,70 @@ def detectar_marcador_aruco(
                 }
 
     return None
+
+
+@dataclass(frozen=True)
+class EscalaResuelta:
+    """Escala métrica de UNA imagen (V1/V-01): px/cm en la resolución recibida y su origen."""
+
+    ppc_efectivo: float  # px/cm en la imagen tal como llegó
+    base_ppc_1280: float  # la misma escala referida a 1280 px de ancho
+    metodo: str  # aruco_en_vivo | manual_parametro | aruco_guardado | fabrica_cenital
+    aruco_detectado: bool = False
+    aruco_id: Optional[int] = None
+
+
+def ppc_para_ancho(base_ppc_1280: float, ancho_px: int) -> float:
+    """Lleva una escala referida a 1280 px de ANCHO a una imagen de `ancho_px`.
+
+    Es la inversa exacta de cómo se guarda (`ppc_medido / (ancho / 1280)`), así que solo
+    es válida para fotogramas con la misma relación de aspecto que la calibración (V3).
+    """
+    return float(base_ppc_1280) * (float(ancho_px) / float(DEFAULT_REF_WIDTH))
+
+
+def resolver_escala(
+    img: np.ndarray,
+    tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
+    pixels_per_cm_override: Optional[float] = None,
+    dibujar: bool = True,
+) -> EscalaResuelta:
+    """Única fuente de la escala px/cm del pipeline (V1): `/vision`, capturas Dahua/RTSP y HUD.
+
+    Prioridad: ArUco en la imagen > override explícito > calibración guardada > fábrica.
+    Con ArUco se usa el px/cm MEDIDO en esta imagen, sin normalizar por el ancho ni
+    desnormalizar por el lado mayor (ese par de conversiones era el defecto V-01 en fotos
+    verticales: −45 % a −70 % de peso).
+    """
+    _, ancho = img.shape[:2]
+    resultado_aruco = detectar_marcador_aruco(img, tamano_marcador_cm=tamano_marcador_cm, dibujar=dibujar)
+    if resultado_aruco is not None:
+        return EscalaResuelta(
+            ppc_efectivo=float(resultado_aruco["pixels_per_cm_medido"]),
+            base_ppc_1280=float(resultado_aruco["pixels_per_cm_base1280"]),
+            metodo="aruco_en_vivo",
+            aruco_detectado=True,
+            aruco_id=resultado_aruco["marcador_id"],
+        )
+
+    metodo = "fabrica_cenital"
+    base_ppc = float(DEFAULT_PIXELS_PER_CM_AT_1280)
+    aruco_id: Optional[int] = None
+    if pixels_per_cm_override and pixels_per_cm_override > 0:
+        base_ppc = float(pixels_per_cm_override)
+        metodo = "manual_parametro"
+    else:
+        calib = cargar_calibracion_persistente()
+        if calib and calib.get("pixels_per_cm_base1280"):
+            base_ppc = float(calib["pixels_per_cm_base1280"])
+            metodo = "aruco_guardado"
+            aruco_id = calib.get("marcador_id")
+    return EscalaResuelta(
+        ppc_efectivo=ppc_para_ancho(base_ppc, ancho),
+        base_ppc_1280=base_ppc,
+        metodo=metodo,
+        aruco_id=aruco_id,
+    )
 
 
 def calcular_momentos_hu(contorno: np.ndarray) -> List[float]:
@@ -467,36 +532,19 @@ def ejecutar_inferencia_morfometrica_sync(
     img_anotada = img_bgr.copy()
     angulo_solicitado = _normalizar_angulo_vista(angulo_vista)
 
-    # 1. Resolución de escala métrica (Prioridad: ArUco en vivo > Override manual > Calibración guardada > Fábrica)
-    metodo_calibracion = "fabrica_cenital"
-    base_ppc = DEFAULT_PIXELS_PER_CM_AT_1280
-    aruco_detectado = False
-    aruco_id: Optional[int] = None
-
-    resultado_aruco = detectar_marcador_aruco(
+    # 1. Escala métrica (V1): una sola función para todos los canales.
+    escala = resolver_escala(
         img_anotada,
         tamano_marcador_cm=tamano_marcador_cm,
-        dibujar=True,
+        pixels_per_cm_override=pixels_per_cm_override,
     )
-    if resultado_aruco is not None:
-        base_ppc = resultado_aruco["pixels_per_cm_base1280"]
-        metodo_calibracion = "aruco_en_vivo"
-        aruco_detectado = True
-        aruco_id = resultado_aruco["marcador_id"]
-    elif pixels_per_cm_override and pixels_per_cm_override > 0:
-        base_ppc = float(pixels_per_cm_override)
-        metodo_calibracion = "manual_parametro"
-    else:
-        calib = cargar_calibracion_persistente()
-        if calib and calib.get("pixels_per_cm_base1280"):
-            base_ppc = float(calib["pixels_per_cm_base1280"])
-            metodo_calibracion = "aruco_guardado"
-            aruco_id = calib.get("marcador_id")
-
-    # Usar el lado mayor normaliza igual fotos verticales (móvil portrait) y horizontales (landscape)
-    lado_mayor = float(max(ancho_orig, alto_orig))
-    factor_resolucion = lado_mayor / float(DEFAULT_REF_WIDTH)
-    pixels_per_cm_efectivo = base_ppc * factor_resolucion
+    metodo_calibracion = escala.metodo
+    base_ppc = escala.base_ppc_1280
+    aruco_detectado = escala.aruco_detectado
+    aruco_id = escala.aruco_id
+    pixels_per_cm_efectivo = escala.ppc_efectivo
+    # Relación imagen/1280 implícita en la escala (solo la usa la escala adaptativa heredada).
+    factor_resolucion = pixels_per_cm_efectivo / base_ppc if base_ppc > 0 else 0.0
     if pixels_per_cm_efectivo <= 0:
         raise ValueError("El factor de calibración pixels_per_cm debe ser mayor a 0.")
 

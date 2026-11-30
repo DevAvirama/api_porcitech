@@ -6,10 +6,9 @@ rectangular de largo conocido; YOLO se sustituye por un doble que devuelve esa
 máscara. El largo en cm que reporta `ejecutar_inferencia_morfometrica_sync`
 debe ser el real (±0.5 %) en 1280x720, 720x1280 y 3024x4032.
 
-Las resoluciones verticales fallan hoy por el defecto V-01 (normalización por
-ancho y desnormalización por lado mayor, `pipeline.py:206-207` y `:403-406`).
-Se marcan `xfail(strict=True)`: cuando V1 (Ola 3) lo corrija, la prueba pasará
-y el modo estricto obligará a retirar la marca.
+Las resoluciones verticales fallaban por el defecto V-01 (normalización por
+ancho y desnormalización por lado mayor). V1 (Ola 3) lo corrige con
+`pipeline.resolver_escala`: con ArUco se usa el px/cm medido en la propia imagen.
 """
 import cv2
 import numpy as np
@@ -24,12 +23,6 @@ TAMANO_MARCADOR_CM = 25.0
 LARGO_CERDO_CM = 60.0
 ANCHO_CERDO_CM = 22.0
 TOLERANCIA_REL = 0.005  # ±0.5 %
-
-XFAIL_V01 = pytest.mark.xfail(
-    strict=True,
-    reason="V-01: la escala ArUco se distorsiona en fotos verticales; se corrige en V1 (Ola 3)",
-)
-
 
 def _resultado_yolo_falso(contorno):
     return resultado_yolo_falso([(contorno, 0.95)])
@@ -65,8 +58,8 @@ def _escena_sintetica(ancho, alto, ppc, cerdo_vertical):
     ("ancho", "alto", "ppc", "cerdo_vertical"),
     [
         pytest.param(1280, 720, 12.0, False, id="1280x720-horizontal"),
-        pytest.param(720, 1280, 10.0, True, id="720x1280-vertical", marks=XFAIL_V01),
-        pytest.param(3024, 4032, 30.0, False, id="3024x4032-vertical", marks=XFAIL_V01),
+        pytest.param(720, 1280, 10.0, True, id="720x1280-vertical"),
+        pytest.param(3024, 4032, 30.0, False, id="3024x4032-vertical"),
     ],
 )
 def test_largo_cm_invariante_a_la_resolucion(monkeypatch, ancho, alto, ppc, cerdo_vertical):
@@ -95,14 +88,24 @@ def test_largo_cm_invariante_a_la_resolucion(monkeypatch, ancho, alto, ppc, cerd
     assert resultado["ancho_cm"] == pytest.approx(ANCHO_CERDO_CM, rel=TOLERANCIA_REL * 2)
 
 
-def test_v01_vertical_documenta_distorsion_actual(monkeypatch):
-    """Sanidad del xfail: hoy la foto vertical 720x1280 sale escalada por 720/1280."""
+def test_v1_escala_aruco_es_la_medida_en_la_imagen(monkeypatch):
+    """V1: con marcador, `pixels_per_cm_utilizado` es el px/cm medido, sin factores de resolución."""
     img, contorno = _escena_sintetica(720, 1280, 10.0, True)
     monkeypatch.setattr(pipeline, "predict_yolo_safe", lambda model, img_bgr, conf=0.45: _resultado_yolo_falso(contorno))
     monkeypatch.setattr(pipeline, "cargar_calibracion_persistente", lambda: None)
     resultado = pipeline.ejecutar_inferencia_morfometrica_sync(
         model=None, img_bgr=img, tamano_marcador_cm=TAMANO_MARCADOR_CM, angulo_vista="cenital"
     )
-    if abs(resultado["largo_cm"] / LARGO_CERDO_CM - 1) <= TOLERANCIA_REL:
-        pytest.skip("V-01 ya corregido; retirar esta prueba junto con el xfail")
-    assert resultado["largo_cm"] == pytest.approx(LARGO_CERDO_CM * 720 / 1280, rel=0.01)
+    assert resultado["pixels_per_cm_utilizado"] == pytest.approx(10.0, rel=TOLERANCIA_REL)
+
+
+def test_resolver_escala_base1280_se_convierte_por_el_ancho(monkeypatch):
+    """Override y calibración guardada están referidos a 1280 px de ancho (como se guardan)."""
+    monkeypatch.setattr(pipeline, "cargar_calibracion_persistente", lambda: {"pixels_per_cm_base1280": 6.6})
+    lienzo = np.full((1080, 1920, 3), 255, dtype=np.uint8)
+    escala = pipeline.resolver_escala(lienzo, pixels_per_cm_override=None, dibujar=False)
+    assert escala.metodo == "aruco_guardado"
+    assert escala.ppc_efectivo == pytest.approx(6.6 * 1920 / 1280)
+    escala = pipeline.resolver_escala(lienzo, pixels_per_cm_override=7.0, dibujar=False)
+    assert escala.metodo == "manual_parametro"
+    assert escala.ppc_efectivo == pytest.approx(7.0 * 1920 / 1280)

@@ -86,7 +86,7 @@ ESCENAS: Tuple[Escena, ...] = (
            (Cerdo("engorde", (820, 420)),), usar_xgboost=True),
     Escena("E03", "Cenital, tablero, 1280x720, lechón", 1280, 720, 9.0,
            (Cerdo("lechon", (850, 400)),)),
-    Escena("E04", "Vertical 720x1280 con tablero (registra la distorsión V-01)", 720, 1280, 7.0,
+    Escena("E04", "Vertical 720x1280 con tablero (V1: mismo cerdo y escala que E01)", 720, 1280, 7.0,
            (Cerdo("engorde", (380, 840), angulo_deg=90.0),)),
     Escena("E05", "Móvil 3024x4032, tablero, modo_movil", 3024, 4032, 18.0,
            (Cerdo("engorde", (1520, 2700)),), kwargs={"modo_movil": True}),
