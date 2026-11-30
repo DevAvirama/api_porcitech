@@ -103,6 +103,10 @@ Solo tras restaurar con el script **y** revisar los datos:
 5. Arrancar la API: `docker compose -f docker-compose.prod.yml start api` y revisar
    `docker compose -f docker-compose.prod.yml logs -f api`.
    **Ojo:** al arrancar, `scripts/init_db.py` vuelve a ejecutar `init.sql` sobre la base.
+   Desde S0 (Ola 1) la semilla de `usuarios` usa `ON CONFLICT DO NOTHING`: no modifica
+   usuarios existentes (contraseña, nombre ni correo). Tras el primer despliegue con S0,
+   cambiar la contraseña de `admin@sigep.com` en producción y confirmar con
+   `inventario_tokens.sh` que ninguna cuenta conserva un hash de semilla.
 6. Conservar `porcitech_db_anterior_<fecha>` hasta confirmar que todo funciona; después,
    `dropdb`.
 

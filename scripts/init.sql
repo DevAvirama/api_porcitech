@@ -733,12 +733,11 @@ BEGIN
 END $$;
 
 -- 7. USUARIO ADMINISTRADOR INICIAL (ÚNICA SEMILLA DEL SISTEMA)
+-- init_db.py ejecuta este script en CADA arranque de la API: la semilla solo se
+-- inserta en una base vacía y NUNCA sobrescribe un usuario existente (ni su
+-- contraseña, nombre o correo). Sin columna de conflicto para ignorar también un
+-- choque por el email UNIQUE. Tras el primer despliegue, cambiar la contraseña. [S0]
 INSERT INTO usuarios (id, nombre, apellido, email, password_hash, rol, telefono, activo, sync_status)
 VALUES
     ('b1eebc99-9c0b-4ef8-bb6d-6bb9bd380a22', 'Julian', 'Barco', 'admin@sigep.com', '$2b$12$ikzt/pdSvBnKVf9bCVBXm.IjSTmoBDznRny/z8zi4Hjhd3M4p7CHC', 'administrador', '3101112233', true, 'synced')
-ON CONFLICT (id) DO UPDATE SET
-    nombre = EXCLUDED.nombre,
-    apellido = EXCLUDED.apellido,
-    email = EXCLUDED.email,
-    password_hash = EXCLUDED.password_hash,
-    rol = EXCLUDED.rol;
+ON CONFLICT DO NOTHING;
