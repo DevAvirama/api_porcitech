@@ -143,6 +143,9 @@ class PesajeVisionResponse(BaseModel):
     )
     incertidumbre_kg: Optional[float] = Field(None, description="Incertidumbre del peso estimado (null hasta E4)")
     version_modelo: Optional[str] = Field(None, description="Huella de los pesos que produjeron el peso (yolo-<sha8>+xgb-<sha8>|huxley)")
+    advertencia: Optional[str] = Field(
+        None, description="V7: el peso no está calibrado contra báscula (referencia, no peso oficial)"
+    )
     mensaje: Optional[str] = None
 
     @model_validator(mode="after")

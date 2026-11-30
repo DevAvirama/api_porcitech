@@ -7,7 +7,12 @@ import pytest
 
 from app.core.config import Settings
 
-FLAGS = ("VISION_REQUIERE_ESCALA_MEDIDA", "WEB_PESAJE_FOTO_HABILITADO", "MOVIL_PESAJE_IA_PERSISTIR")
+FLAGS = (
+    "VISION_REQUIERE_ESCALA_MEDIDA",
+    "WEB_PESAJE_FOTO_HABILITADO",
+    "MOVIL_PESAJE_IA_PERSISTIR",
+    "VISION_XGBOOST_HABILITADO",
+)
 
 
 @pytest.fixture
@@ -22,6 +27,8 @@ def test_valores_por_defecto_preservan_conducta_actual(sin_flags_en_entorno):
     assert s.VISION_REQUIERE_ESCALA_MEDIDA is False
     assert s.WEB_PESAJE_FOTO_HABILITADO is True
     assert s.MOVIL_PESAJE_IA_PERSISTIR is True
+    # V7 (Ola 3): XGBoost apagado en todos los entornos.
+    assert s.VISION_XGBOOST_HABILITADO is False
 
 
 @pytest.mark.parametrize("nombre", FLAGS)

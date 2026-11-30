@@ -67,6 +67,7 @@ from app.vision.contrato import (
     FUENTE_DAHUA_EN_VIVO,
     FUENTES_SUBIDA,
     MetadatosInvalidos,
+    advertencia_peso,
     camaras_fijas,
     escala_es_medida,
     fuente_por_defecto_subida,
@@ -393,6 +394,7 @@ async def _respuesta_vision_reintento(db: AsyncSession, registro: RegistroPeso, 
         escala_medida=escala_es_medida(registro.metodo_calibracion, registro.fuente_captura),
         incertidumbre_kg=registro.incertidumbre_kg,
         version_modelo=registro.version_modelo,
+        advertencia=advertencia_peso(registro.algoritmo_peso),
         reintento=True,
         mensaje="Pesaje ya registrado con este id_local; no se repitió la inferencia.",
     )
@@ -444,6 +446,7 @@ def _construir_respuesta_vision(
         motivo_rechazo=None,
         incertidumbre_kg=meta["incertidumbre_kg"],
         version_modelo=captura.get("version_modelo"),
+        advertencia=advertencia_peso(algoritmo),
         mensaje=f"Detección y estimación de peso exitosa ({angulo_vista or 'cenital'}).",
     )
 

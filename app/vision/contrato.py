@@ -58,6 +58,29 @@ def escala_es_medida(metodo_calibracion: Optional[str], fuente_captura: Optional
     return metodo_calibracion == "aruco_guardado" and fuente_captura in FUENTES_CAMARA_FIJA
 
 
+# V7: el peso por visión no está validado contra báscula (sección 4 del plan).
+ADVERTENCIA_HUXLEY = (
+    "Peso estimado con la ecuación alométrica de Huxley, no calibrada contra báscula: "
+    "úselo como referencia, no como peso oficial."
+)
+ADVERTENCIA_XGBOOST = (
+    "Peso estimado con un modelo XGBoost entrenado con datos sintéticos y no validado contra "
+    "báscula: úselo como referencia, no como peso oficial."
+)
+
+
+def advertencia_peso(algoritmo_peso: Optional[str]) -> str:
+    return ADVERTENCIA_XGBOOST if algoritmo_peso == "xgboost" else ADVERTENCIA_HUXLEY
+
+
+def estado_xgboost(xgb_model: Any, habilitado: Optional[bool] = None) -> str:
+    """'cargado' | 'desactivado' (VISION_XGBOOST_HABILITADO=false) | 'no_disponible'."""
+    if xgb_model is not None:
+        return "cargado"
+    habilitado = settings.VISION_XGBOOST_HABILITADO if habilitado is None else habilitado
+    return "no_disponible" if habilitado else "desactivado"
+
+
 def huella_archivo(ruta: Optional[str]) -> Optional[str]:
     """Primeros 8 hex del SHA-256 del archivo, o None si no existe."""
     if not ruta:

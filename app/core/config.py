@@ -82,6 +82,12 @@ class Settings(BaseSettings):
     # (pipeline.ejecutar_inferencia_morfometrica_sync). Encender solo en la Ola 5, cuando
     # la web ya no envíe pixels_per_cm (V4) y el móvil maneje el 422 (V9-MOV).
     VISION_REQUIERE_ESCALA_MEDIDA: bool = False
+    # V7 / V-04, C-03: el XGBoost de weights/ se entrenó con datos sintéticos generados por
+    # la propia fórmula de Huxley (≈61 kg constantes por debajo de ~59 kg, satura en
+    # ≈183 kg). Apagado en todos los entornos: el peso sale de Huxley con la advertencia
+    # "no calibrado contra báscula". La función del pipeline sigue aceptando `xgb_model`
+    # para laboratorio y modo sombra. Volver a encender solo con un modelo validado (E4).
+    VISION_XGBOOST_HABILITADO: bool = False
     # V11: pestaña de pesaje por foto subida en la web. Pasa a false en V11 y
     # solo vuelve a true tras superar la puerta T2.
     WEB_PESAJE_FOTO_HABILITADO: bool = True

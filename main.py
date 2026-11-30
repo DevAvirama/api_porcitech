@@ -16,6 +16,7 @@ from app.core.lifespan import lifespan
 from app.core.rate_limit import limiter, manejar_limite_excedido
 from app.api.deps import get_db
 from app.api.v1.api import api_router
+from app.vision.contrato import estado_xgboost
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,9 @@ async def health_check(db: AsyncSession = Depends(get_db)):
             "service": f"{settings.PROJECT_NAME} v{settings.VERSION}",
             "ai_vision_loaded": hasattr(app.state, "yolo_model") and app.state.yolo_model is not None,
             "xgboost_loaded": hasattr(app.state, "xgb_model") and app.state.xgb_model is not None,
+            # V7: 'desactivado' (VISION_XGBOOST_HABILITADO=false) | 'cargado' | 'no_disponible'
+            "xgboost_estado": getattr(app.state, "xgboost_estado", None)
+            or estado_xgboost(getattr(app.state, "xgb_model", None)),
             "aruco_calibration_loaded": calib is not None,
         }
     except Exception as exc:
