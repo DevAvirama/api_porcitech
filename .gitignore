@@ -47,3 +47,6 @@ weights/*.pt
 !weights/.gitkeep
 !weights/best.pt
 scratch/
+
+# Respaldos de base de datos (deploy/respaldo_bd.sh)
+respaldos/
