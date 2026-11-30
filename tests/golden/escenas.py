@@ -48,6 +48,7 @@ TALLAS_CM: Dict[str, Tuple[float, float]] = {
     "engorde": (115.0, 34.0),
     "corto": (90.0, 55.0),  # proporción de vista lateral/oblicua
     "diminuto": (10.0, 4.0),  # por debajo de MIN_AREA_PIXELES
+    "pequeno": (40.0, 14.0),  # segundo cerdo con < 30 % del área de un engorde (V8)
 }
 
 
@@ -103,12 +104,18 @@ ESCENAS: Tuple[Escena, ...] = (
            (Cerdo("corto", (820, 400)),), kwargs={"angulo_vista": "auto"}),
     Escena("E10", "Sin máscara: bbox x FACTOR_OCUPACION_DORSAL", 1280, 720, 7.0,
            (Cerdo("engorde", (820, 420)),), con_mascara=False),
-    Escena("E11", "Dos cerdos: gana el de mayor confianza", 1280, 720, 5.0,
-           (Cerdo("engorde", (800, 180), confianza=0.80), Cerdo("levante", (640, 540), confianza=0.93))),
+    Escena("E11", "Dos cerdos grandes (V8: multiples_cerdos)", 1280, 720, 5.0,
+           (Cerdo("engorde", (800, 180), confianza=0.80), Cerdo("levante", (640, 540), confianza=0.93)),
+           error="más de un cerdo"),
+    Escena("E12", "Segundo cerdo < 30 % y separado: gana el central aunque tenga menor confianza", 1280, 720, 7.0,
+           (Cerdo("engorde", (720, 420), confianza=0.80), Cerdo("pequeno", (1100, 120), confianza=0.95))),
     Escena("R01", "Cerdo tocando el borde con validar_bordes=True", 1280, 720, 7.0,
            (Cerdo("engorde", (1000, 420)),), kwargs={"validar_bordes": True}, error="toca el borde"),
     Escena("R02", "Cerdo por debajo de MIN_AREA_PIXELES", 1280, 720, 5.0,
            (Cerdo("diminuto", (800, 400)),), error="tamaño suficiente"),
+    Escena("R03", "Cerdo pequeño en contacto con el sujeto (V8: cerdos_en_contacto)", 1280, 720, 7.0,
+           (Cerdo("engorde", (720, 420), confianza=0.80), Cerdo("pequeno", (720, 591), confianza=0.95)),
+           error="en contacto"),
     Escena("R04", "Vista lateral explícita (V6: vista_no_cenital)", 1280, 720, 7.0,
            (Cerdo("engorde", (820, 420)),), kwargs={"angulo_vista": "lateral"}, error="vista cenital"),
 )

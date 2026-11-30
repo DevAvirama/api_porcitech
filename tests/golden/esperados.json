@@ -1,7 +1,7 @@
 {
   "metadatos": {
-    "generado": "2026-11-30T16:20:40+00:00",
-    "commit_base": "4884eac",
+    "generado": "2026-11-30T16:22:56+00:00",
+    "commit_base": "d1f3b9d",
     "python": "3.14.10",
     "opencv": "5.0.0",
     "numpy": "2.5.2",
@@ -179,15 +179,19 @@
       }
     },
     "E11": {
-      "descripcion": "Dos cerdos: gana el de mayor confianza",
+      "descripcion": "Dos cerdos grandes (V8: multiples_cerdos)",
+      "error": "Hay más de un cerdo en la imagen (otro ocupa el 155 % del área del cerdo central). Aísle al animal que va a pesar y vuelva a capturar."
+    },
+    "E12": {
+      "descripcion": "Segundo cerdo < 30 % y separado: gana el central aunque tenga menor confianza",
       "resultado": {
-        "peso_estimado_kg": 79.2,
-        "peso_huxley_referencia_kg": 79.2,
-        "largo_cm": 91.52,
-        "ancho_cm": 28.47,
-        "ancho_toracico_cm": 28.47,
-        "area_cm2": 2168.04,
-        "pixels_per_cm_utilizado": 4.917,
+        "peso_estimado_kg": 124.34,
+        "peso_huxley_referencia_kg": 124.34,
+        "largo_cm": 116.24,
+        "ancho_cm": 34.41,
+        "ancho_toracico_cm": 34.41,
+        "area_cm2": 3328.82,
+        "pixels_per_cm_utilizado": 6.917,
         "algoritmo_peso": "alomorfico_huxley",
         "metodo_calibracion": "aruco_en_vivo",
         "angulo_vista": "cenital",
@@ -202,6 +206,10 @@
     "R02": {
       "descripcion": "Cerdo por debajo de MIN_AREA_PIXELES",
       "error": "No se detectó ningún ejemplar porcino con tamaño suficiente en la imagen."
+    },
+    "R03": {
+      "descripcion": "Cerdo pequeño en contacto con el sujeto (V8: cerdos_en_contacto)",
+      "error": "El cerdo a pesar está en contacto con otro animal y su silueta no se puede separar. Sepárelos y vuelva a capturar."
     },
     "R04": {
       "descripcion": "Vista lateral explícita (V6: vista_no_cenital)",

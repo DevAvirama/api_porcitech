@@ -573,6 +573,185 @@ def normalizar_angulo_vista(angulo: Optional[str]) -> str:
     return "cenital"
 
 
+# V8 / V-10, P0-7: escena con un solo sujeto válido.
+MARGEN_BORDE_PX = 6.0  # el sujeto no puede tocar el borde (validación siempre activa)
+UMBRAL_SEGUNDO_CERDO = 0.30  # otro cerdo con área > 30 % del sujeto → escena ambigua
+DILATACION_CONTACTO_PX = 3  # máscaras a ≤ 3 px se consideran en contacto
+
+
+def extraer_siluetas(resultados: Any) -> List[Dict[str, Any]]:
+    """Convierte la salida de YOLO en siluetas con área ≥ MIN_AREA_PIXELES (en píxeles)."""
+    if not resultados or len(resultados[0].boxes) == 0:
+        raise RechazoVision(
+            "sin_deteccion",
+            "No se detectó ningún ejemplar porcino en la fotografía. "
+            "Intente enfocar al animal completo con mejor iluminación.",
+        )
+    res = resultados[0]
+    boxes = res.boxes
+    tiene_mascaras = res.masks is not None and len(res.masks.xy) > 0
+    siluetas: List[Dict[str, Any]] = []
+    for idx in range(len(boxes)):
+        confianza = float(boxes.conf[idx].cpu().numpy())
+        x1, y1, x2, y2 = [float(v) for v in boxes.xyxy[idx].cpu().numpy()]
+        contorno_pts = None
+        if tiene_mascaras and idx < len(res.masks.xy) and len(res.masks.xy[idx]) >= 3:
+            contorno_pts = np.array(res.masks.xy[idx], dtype=np.int32)
+            area_px2 = float(cv2.contourArea(contorno_pts))
+            if area_px2 < MIN_AREA_PIXELES:
+                continue
+            (_, _), (dim1_px, dim2_px), _ = cv2.minAreaRect(contorno_pts)
+            largo_px = float(max(dim1_px, dim2_px))
+            ancho_px = float(min(dim1_px, dim2_px))
+            ancho_torax_px = calcular_ancho_toracico_px(contorno_pts, largo_px, ancho_px)
+            momentos_hu = calcular_momentos_hu(contorno_pts)
+            momentos = cv2.moments(contorno_pts)
+            centro = (
+                (momentos["m10"] / momentos["m00"], momentos["m01"] / momentos["m00"])
+                if momentos["m00"] > 0
+                else ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+            )
+        else:
+            dx_px = max(x2 - x1, 1.0)
+            dy_px = max(y2 - y1, 1.0)
+            area_bbox = float(dx_px * dy_px)
+            if area_bbox < MIN_AREA_PIXELES:
+                continue
+            largo_px = float(max(dx_px, dy_px))
+            ancho_px = float(min(dx_px, dy_px))
+            area_px2 = area_bbox * FACTOR_OCUPACION_DORSAL
+            ancho_torax_px = float(ancho_px * 0.92)
+            momentos_hu = [0.0] * 7
+            centro = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+        siluetas.append(
+            {
+                "confianza": round(confianza, 4),
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "contorno_pts": contorno_pts,
+                "area_px2": area_px2,
+                "largo_px": largo_px,
+                "ancho_px": ancho_px,
+                "ancho_torax_px": ancho_torax_px,
+                "momentos_hu": momentos_hu,
+                "centro": centro,
+            }
+        )
+    if not siluetas:
+        raise RechazoVision(
+            "area_insuficiente", "No se detectó ningún ejemplar porcino con tamaño suficiente en la imagen."
+        )
+    return siluetas
+
+
+def _toca_borde(silueta: Dict[str, Any], ancho: int, alto: int) -> bool:
+    m = MARGEN_BORDE_PX
+    return (
+        silueta["x1"] <= m
+        or silueta["y1"] <= m
+        or silueta["x2"] >= (ancho - m)
+        or silueta["y2"] >= (alto - m)
+    )
+
+
+def _mascara_silueta(silueta: Dict[str, Any], forma: Tuple[int, int]) -> np.ndarray:
+    mascara = np.zeros(forma, dtype=np.uint8)
+    if silueta["contorno_pts"] is not None:
+        cv2.fillPoly(mascara, [silueta["contorno_pts"]], 255)
+    else:
+        cv2.rectangle(
+            mascara,
+            (int(silueta["x1"]), int(silueta["y1"])),
+            (int(silueta["x2"]), int(silueta["y2"])),
+            255,
+            thickness=-1,
+        )
+    return mascara
+
+
+def siluetas_en_contacto(a: Dict[str, Any], b: Dict[str, Any], ancho: int, alto: int) -> bool:
+    """True si la máscara de `b` queda a ≤ DILATACION_CONTACTO_PX de la de `a`."""
+    d = DILATACION_CONTACTO_PX
+    if (
+        a["x2"] + d < b["x1"]
+        or b["x2"] + d < a["x1"]
+        or a["y2"] + d < b["y1"]
+        or b["y2"] + d < a["y1"]
+    ):
+        return False
+    nucleo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * d + 1, 2 * d + 1))
+    dilatada = cv2.dilate(_mascara_silueta(a, (alto, ancho)), nucleo)
+    return bool(np.any(cv2.bitwise_and(dilatada, _mascara_silueta(b, (alto, ancho)))))
+
+
+def seleccionar_sujeto(
+    siluetas: List[Dict[str, Any]], ancho: int, alto: int
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Elige el cerdo a pesar y valida la escena (V8). Devuelve (sujeto, otros cerdos pequeños).
+
+    - Sujeto: el más cercano al centro de la imagen (no el de mayor confianza); a igual
+      distancia, el de mayor confianza.
+    - Rechazos (RechazoVision): `cerdo_en_borde` si el sujeto toca el borde (margen 6 px,
+      siempre activo); `multiples_cerdos` si otro cerdo tiene área > 30 % del sujeto;
+      `cerdos_en_contacto` si otro cerdo (aunque sea pequeño) toca su máscara (3 px).
+    """
+    cx, cy = ancho / 2.0, alto / 2.0
+    ordenadas = sorted(
+        siluetas,
+        key=lambda s: (
+            round(((s["centro"][0] - cx) ** 2 + (s["centro"][1] - cy) ** 2) ** 0.5, 3),
+            -s["confianza"],
+        ),
+    )
+    principal, otras = ordenadas[0], ordenadas[1:]
+    if _toca_borde(principal, ancho, alto):
+        raise RechazoVision(
+            "cerdo_en_borde", "El porcino toca el borde del encuadre. Capture cuando esté centrado."
+        )
+    for otra in otras:
+        proporcion = otra["area_px2"] / max(principal["area_px2"], 1.0)
+        if proporcion > UMBRAL_SEGUNDO_CERDO:
+            raise RechazoVision(
+                "multiples_cerdos",
+                f"Hay más de un cerdo en la imagen (otro ocupa el {proporcion * 100:.0f} % del área del "
+                "cerdo central). Aísle al animal que va a pesar y vuelva a capturar.",
+            )
+    for otra in otras:
+        if siluetas_en_contacto(principal, otra, ancho, alto):
+            raise RechazoVision(
+                "cerdos_en_contacto",
+                "El cerdo a pesar está en contacto con otro animal y su silueta no se puede separar. "
+                "Sepárelos y vuelva a capturar.",
+            )
+    return principal, otras
+
+
+def _dibujar_silueta(
+    img: np.ndarray, silueta: Dict[str, Any], color: Tuple[int, int, int], etiqueta: Optional[str]
+) -> None:
+    if silueta["contorno_pts"] is not None:
+        cv2.polylines(img, [silueta["contorno_pts"]], isClosed=True, color=color, thickness=3)
+    cv2.rectangle(
+        img,
+        (int(silueta["x1"]), int(silueta["y1"])),
+        (int(silueta["x2"]), int(silueta["y2"])),
+        color,
+        3,
+    )
+    if etiqueta:
+        cv2.putText(
+            img,
+            etiqueta,
+            (int(silueta["x1"]), max(int(silueta["y1"]) - 10, 24)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            color,
+            2,
+        )
+
+
 def ejecutar_inferencia_morfometrica_sync(
     model: YOLO,
     img_bgr: np.ndarray,
@@ -592,6 +771,7 @@ def ejecutar_inferencia_morfometrica_sync(
     subidas, que nunca usan la calibración guardada (V3).
     `marcador_requerido`: el cliente fotografió el marcador; si no se detecta se rechaza
     (422 `marcador_no_detectado`) en vez de degradar en silencio a otra escala (V9).
+    `validar_bordes`: se acepta por compatibilidad y se ignora; el borde se valida siempre (V8).
     """
     alto_orig, ancho_orig = img_bgr.shape[:2]
     angulo_final = normalizar_angulo_vista(angulo_vista)  # V6: 422 vista_no_cenital antes de todo
@@ -636,149 +816,57 @@ def ejecutar_inferencia_morfometrica_sync(
     if pixels_per_cm_efectivo <= 0:
         raise ValueError("El factor de calibración pixels_per_cm debe ser mayor a 0.")
 
-    # 2. Detección y segmentación con fallback sensible para ángulos laterales u oblicuos en campo
+    # 2. Detección y segmentación (V8: un solo umbral, sin reintento con conf=0.22).
     resultados = predict_yolo_safe(model, img_bgr, conf=conf_threshold)
-    if (not resultados or len(resultados[0].boxes) == 0) and conf_threshold > 0.22:
-        resultados = predict_yolo_safe(model, img_bgr, conf=0.22)
-    if not resultados or len(resultados[0].boxes) == 0:
-        raise RechazoVision(
-            "sin_deteccion",
-            "No se detectó ningún ejemplar porcino en la fotografía. "
-            "Intente enfocar al animal completo con mejor iluminación."
-        )
+    siluetas = extraer_siluetas(resultados)
+    principal_sil, otras = seleccionar_sujeto(siluetas, ancho_orig, alto_orig)
 
-    res = resultados[0]
-    boxes = res.boxes
-    tiene_mascaras = res.masks is not None and len(res.masks.xy) > 0
+    # 3. Medidas del sujeto elegido.
+    ppc_local = pixels_per_cm_efectivo
+    metodo_local = metodo_calibracion
+    largo_px = principal_sil["largo_px"]
+    # Escala adaptativa heredada (solo móvil sin referencia y con la flag de V2 apagada;
+    # se elimina en la Ola 5): ajusta la escala si el largo implícito sale de 58–132 cm.
+    if modo_movil and not aruco_detectado and pixels_per_cm_override is None:
+        largo_norm_1280 = largo_px / max(factor_resolucion, 0.25)
+        largo_implicito_cm = largo_norm_1280 / max(base_ppc, 0.1)
+        if largo_implicito_cm > 132.0:
+            ppc_local = (largo_norm_1280 / 118.0) * factor_resolucion
+            metodo_local = "adaptativo_movil"
+        elif largo_implicito_cm < 58.0:
+            ppc_local = (largo_norm_1280 / 74.0) * factor_resolucion
+            metodo_local = "adaptativo_movil"
 
-    candidatos: List[Dict[str, Any]] = []
-    descartados_borde = 0
+    largo_cm = round(largo_px / ppc_local, 2)
+    ancho_cm = round(principal_sil["ancho_px"] / ppc_local, 2)
+    ancho_toracico_cm = round(principal_sil["ancho_torax_px"] / ppc_local, 2)
+    area_cm2 = round(principal_sil["area_px2"] / (ppc_local ** 2), 2)
+    ratio_aspecto = round(largo_cm / max(ancho_cm, 0.01), 2)
+    vector_xgboost = [area_cm2, largo_cm, ancho_cm, ancho_toracico_cm, ratio_aspecto] + principal_sil["momentos_hu"]
+    # Solo usar XGBoost cuando existe máscara real de segmentación (evita alimentar Hu=[0]*7)
+    est = _estimar_peso_hibrido(
+        xgb_model if principal_sil["contorno_pts"] is not None else None,
+        vector_xgboost,
+        area_cm2,
+    )
+    principal = {
+        **principal_sil,
+        "peso_estimado_kg": est["peso_estimado_kg"],
+        "algoritmo_peso": est["algoritmo_peso"],
+        "peso_huxley_referencia_kg": est["peso_huxley_referencia_kg"],
+        "area_cm2": area_cm2,
+        "largo_cm": largo_cm,
+        "ancho_cm": ancho_cm,
+        "ancho_toracico_cm": ancho_toracico_cm,
+        "metodo_calibracion": metodo_local,
+        "ppc_efectivo": ppc_local,
+    }
 
-    for idx in range(len(boxes)):
-        confianza = float(boxes.conf[idx].cpu().numpy())
-        x1, y1, x2, y2 = [float(v) for v in boxes.xyxy[idx].cpu().numpy()]
-
-        if validar_bordes:
-            margen_px = 6.0
-            if (
-                x1 <= margen_px
-                or y1 <= margen_px
-                or x2 >= (ancho_orig - margen_px)
-                or y2 >= (alto_orig - margen_px)
-            ):
-                descartados_borde += 1
-                continue
-
-        contorno_pts = None
-        if tiene_mascaras and idx < len(res.masks.xy) and len(res.masks.xy[idx]) >= 3:
-            contorno_pts = np.array(res.masks.xy[idx], dtype=np.int32)
-            area_px2 = float(cv2.contourArea(contorno_pts))
-            if area_px2 < MIN_AREA_PIXELES:
-                continue
-            (_, _), (dim1_px, dim2_px), _ = cv2.minAreaRect(contorno_pts)
-            largo_px = float(max(dim1_px, dim2_px))
-            ancho_px = float(min(dim1_px, dim2_px))
-            ancho_torax_px = calcular_ancho_toracico_px(contorno_pts, largo_px, ancho_px)
-            momentos_hu = calcular_momentos_hu(contorno_pts)
-        else:
-            dx_px = max(x2 - x1, 1.0)
-            dy_px = max(y2 - y1, 1.0)
-            area_bbox = float(dx_px * dy_px)
-            if area_bbox < MIN_AREA_PIXELES:
-                continue
-            largo_px = float(max(dx_px, dy_px))
-            ancho_px = float(min(dx_px, dy_px))
-            area_px2 = area_bbox * FACTOR_OCUPACION_DORSAL
-            ancho_torax_px = float(ancho_px * 0.92)
-            momentos_hu = [0.0] * 7
-
-        # Escala adaptativa heredada (solo móvil sin referencia y con la flag de V2 apagada;
-        # se elimina en la Ola 5): ajusta la escala si el largo implícito sale de 58–132 cm.
-        ppc_local = pixels_per_cm_efectivo
-        metodo_local = metodo_calibracion
-        if modo_movil and not aruco_detectado and pixels_per_cm_override is None:
-            largo_norm_1280 = largo_px / max(factor_resolucion, 0.25)
-            largo_implicito_cm = largo_norm_1280 / max(base_ppc, 0.1)
-            if largo_implicito_cm > 132.0:
-                ppc_local = (largo_norm_1280 / 118.0) * factor_resolucion
-                metodo_local = "adaptativo_movil"
-            elif largo_implicito_cm < 58.0:
-                ppc_local = (largo_norm_1280 / 74.0) * factor_resolucion
-                metodo_local = "adaptativo_movil"
-
-        largo_cm = round(largo_px / ppc_local, 2)
-        ancho_cm = round(ancho_px / ppc_local, 2)
-        ancho_toracico_cm = round(ancho_torax_px / ppc_local, 2)
-        area_cm2 = round(area_px2 / (ppc_local ** 2), 2)
-        ratio_aspecto = round(largo_cm / max(ancho_cm, 0.01), 2)
-
-        vector_xgboost = [
-            area_cm2,
-            largo_cm,
-            ancho_cm,
-            ancho_toracico_cm,
-            ratio_aspecto,
-        ] + momentos_hu
-
-        # Solo usar XGBoost cuando existe máscara real de segmentación (evita alimentar Hu=[0]*7)
-        est = _estimar_peso_hibrido(
-            xgb_model if contorno_pts is not None else None,
-            vector_xgboost,
-            area_cm2,
-        )
-
-        candidatos.append(
-            {
-                "confianza": round(confianza, 4),
-                "peso_estimado_kg": est["peso_estimado_kg"],
-                "algoritmo_peso": est["algoritmo_peso"],
-                "peso_huxley_referencia_kg": est["peso_huxley_referencia_kg"],
-                "area_cm2": area_cm2,
-                "largo_cm": largo_cm,
-                "ancho_cm": ancho_cm,
-                "ancho_toracico_cm": ancho_toracico_cm,
-                "ratio_aspecto": ratio_aspecto,
-                "angulo_vista": angulo_final,
-                "metodo_calibracion": metodo_local,
-                "ppc_efectivo": ppc_local,
-                "x1": x1,
-                "y1": y1,
-                "x2": x2,
-                "y2": y2,
-                "contorno_pts": contorno_pts,
-            }
-        )
-
-    if not candidatos:
-        if descartados_borde > 0:
-            raise RechazoVision("cerdo_en_borde", "El porcino toca el borde del encuadre. Capture cuando esté centrado.")
-        raise RechazoVision(
-            "area_insuficiente", "No se detectó ningún ejemplar porcino con tamaño suficiente en la imagen."
-        )
-
-    candidatos.sort(key=lambda c: c["confianza"], reverse=True)
-    principal = candidatos[0]
-
-    for cand in candidatos:
-        if cand["contorno_pts"] is not None:
-            cv2.polylines(img_anotada, [cand["contorno_pts"]], isClosed=True, color=(16, 185, 129), thickness=3)
-        cv2.rectangle(
-            img_anotada,
-            (int(cand["x1"]), int(cand["y1"])),
-            (int(cand["x2"]), int(cand["y2"])),
-            (16, 185, 129),
-            3,
-        )
-        etiqueta = f"Porcino: {cand['confianza']*100:.0f}% | {cand['peso_estimado_kg']} kg"
-        cv2.putText(
-            img_anotada,
-            etiqueta,
-            (int(cand["x1"]), max(int(cand["y1"]) - 10, 24)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (16, 185, 129),
-            2,
-        )
+    # 4. Anotación: el sujeto en verde con su peso; otros cerdos pequeños (<30 %) en gris.
+    for otra in otras:
+        _dibujar_silueta(img_anotada, otra, (148, 163, 184), None)
+    etiqueta = f"Porcino: {principal['confianza']*100:.0f}% | {principal['peso_estimado_kg']} kg"
+    _dibujar_silueta(img_anotada, principal, (16, 185, 129), etiqueta)
 
     _, buffer_jpg = cv2.imencode(".jpg", img_anotada, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
     imagen_base64 = f"data:image/jpeg;base64,{base64.b64encode(buffer_jpg).decode('utf-8')}"
