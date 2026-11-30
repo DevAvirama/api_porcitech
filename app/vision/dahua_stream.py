@@ -23,6 +23,12 @@ logger = logging.getLogger(__name__)
 
 MAX_STREAM_CLIENTS = 10
 
+# V10 / M-08: el canal 2 de la TPC-BF es térmico; su imagen no sirve para la morfometría.
+CANAL_TERMICO = 2
+MENSAJE_CANAL_TERMICO = (
+    "El canal 2 (térmico) no permite estimar el peso: capture con el canal 1 (óptico)."
+)
+
 
 class DahuaStreamManager:
     """
@@ -358,6 +364,7 @@ class DahuaStreamManager:
         img_anotada = frame.copy()
         canal_nombre = "Canal 1 - Óptico RGB" if self.channel == 1 else "Canal 2 - Sensor Térmico"
         resolucion_str = f"{ancho_orig}x{alto_orig}"
+        es_termico = self.channel == CANAL_TERMICO
         metricas: Dict[str, Any] = {
             "detectado": False,
             "peso_estimado_kg": None,
@@ -370,6 +377,11 @@ class DahuaStreamManager:
             "motivo_rechazo": None,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+
+        if es_termico:
+            # V10: sin inferencia sobre la imagen térmica (la captura la rechazaría igual).
+            self._dibujar_hud_base(img_anotada, canal_nombre, resolucion_str, False)
+            return img_anotada, {**metricas, "mensaje": MENSAJE_CANAL_TERMICO, "motivo_rechazo": "canal_termico"}
 
         try:
             analisis = analizar_fotograma(
@@ -550,28 +562,44 @@ class DahuaStreamManager:
         model: Any,
         pixels_per_cm_override: Optional[float] = None,
         validar_bordes: bool = False,
+        channel: Optional[int] = None,
+        subtype: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Captura un fotograma fresco (o conexión directa RTSP si el stream no está activo/fresco)
         y ejecuta inferencia morfométrica estricta, con la inferencia en vivo en pausa.
+
+        V10: `channel`/`subtype` piden un stream concreto sin cambiar la configuración del
+        stream en vivo; el canal térmico se rechaza (RechazoVision `canal_termico`).
         """
         with self.pausa_inferencia_en_vivo():
-            return self._capture_snapshot(model, pixels_per_cm_override, validar_bordes)
+            return self._capture_snapshot(model, pixels_per_cm_override, validar_bordes, channel, subtype)
 
-    def obtener_fotograma(self) -> np.ndarray:
-        """Fotograma fresco de la cámara fija: el del lector en vivo (≤2 s) o uno por RTSP directo."""
+    def obtener_fotograma(self, channel: Optional[int] = None, subtype: Optional[int] = None) -> np.ndarray:
+        """Fotograma fresco de la cámara fija sin tocar la configuración del stream en vivo (V10).
+
+        Si el canal/subtipo pedido (por omisión, el del stream) es el del stream activo y su
+        último fotograma tiene ≤2 s, se usa ese; si no, se abre una conexión RTSP puntual a
+        ese canal/subtipo. El canal 2 (térmico) se rechaza con `canal_termico`.
+        """
         frame_to_process = None
         with self._lock:
+            canal = self.channel if channel is None else int(channel)
+            subtipo = self.subtype if subtype is None else int(subtype)
+            mismo_stream = (canal, subtipo) == (self.channel, self.subtype)
             is_fresh = (
-                self.connected
+                mismo_stream
+                and self.connected
                 and self.raw_frame is not None
                 and (time.time() - self.last_frame_time) <= 2.0
             )
             if is_fresh:
                 frame_to_process = self.raw_frame.copy()
+        if canal == CANAL_TERMICO:
+            raise RechazoVision("canal_termico", MENSAJE_CANAL_TERMICO)
 
         if frame_to_process is None:
-            url = self.build_rtsp_url()
+            url = self.build_rtsp_url(canal, subtipo)
             safe_url = mask_rtsp_url(url)
             inicio = time.monotonic()
             cap = abrir_captura_rtsp(url)
@@ -590,8 +618,9 @@ class DahuaStreamManager:
                 frame_to_process = frame
             finally:
                 cap.release()
-            with self._lock:
-                self.ultima_resolucion = (int(frame_to_process.shape[1]), int(frame_to_process.shape[0]))
+            if mismo_stream:
+                with self._lock:
+                    self.ultima_resolucion = (int(frame_to_process.shape[1]), int(frame_to_process.shape[0]))
         return frame_to_process
 
     def _capture_snapshot(
@@ -599,8 +628,10 @@ class DahuaStreamManager:
         model: Any,
         pixels_per_cm_override: Optional[float],
         validar_bordes: bool,
+        channel: Optional[int] = None,
+        subtype: Optional[int] = None,
     ) -> Dict[str, Any]:
-        frame_to_process = self.obtener_fotograma()
+        frame_to_process = self.obtener_fotograma(channel, subtype)
 
         # V5: mismos parámetros que el HUD. El override de la petición manda; si no viene, el
         # de /stream/config (el mismo que usa el HUD); si tampoco, ArUco/calibración del pipeline.

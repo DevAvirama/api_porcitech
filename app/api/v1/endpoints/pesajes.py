@@ -5,6 +5,7 @@ import os
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -75,7 +76,7 @@ from app.vision.contrato import (
     version_modelo,
 )
 from app.vision.rtsp_client import capturar_fotograma_v380_sync
-from app.vision.dahua_stream import dahua_stream_manager
+from app.vision.dahua_stream import CANAL_TERMICO, MENSAJE_CANAL_TERMICO, dahua_stream_manager
 
 logger = logging.getLogger(__name__)
 
@@ -502,6 +503,15 @@ async def _inferir(func: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
 
+def _canal_de_url_rtsp(url: str) -> Optional[int]:
+    """Canal Dahua de una URL `.../cam/realmonitor?channel=N&subtype=M` (None si no lo indica)."""
+    valores = parse_qs(urlparse(url).query).get("channel")
+    try:
+        return int(valores[0]) if valores else None
+    except ValueError:
+        return None
+
+
 def _http_rechazo(exc: RechazoVision) -> ErrorConCodigo:
     """422 `{"detail", "codigo", "motivo_rechazo"}` para un rechazo del pipeline (Ola 3)."""
     return ErrorConCodigo(
@@ -599,8 +609,12 @@ async def calibrar_con_aruco(
     if desde_camara:
         origen = "camara"
         try:
+            # Siempre el stream principal óptico (canal 1, subtipo 0): el substream tiene otra
+            # relación de aspecto y su calibración no valdría para las capturas (V3/V10).
             frame = await ejecutor_captura.ejecutar(
                 dahua_stream_manager.obtener_fotograma,
+                channel=1,
+                subtype=0,
                 timeout=settings.RTSP_CAPTURA_TIMEOUT_SECONDS,
             )
         except IANoDisponible as exc:
@@ -902,6 +916,9 @@ async def capturar_peso_en_vivo(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
+    if payload.channel == CANAL_TERMICO:
+        raise _http_rechazo(RechazoVision("canal_termico", MENSAJE_CANAL_TERMICO))
+
     if payload.persistir:
         previa = await _comprobaciones_previas(
             db, payload.id_local, "dahua_en_vivo", id_cerdo=payload.id_cerdo, corral_id=payload.corral_id
@@ -911,20 +928,17 @@ async def capturar_peso_en_vivo(
 
     model = _obtener_modelo(request)
 
-    if payload.channel or payload.subtype is not None:
-        await asyncio.to_thread(
-            dahua_stream_manager.update_config,
-            channel=payload.channel,
-            subtype=payload.subtype,
-        )
-
-    # capture_snapshot ya pausa la inferencia en vivo; los timeouts de FFmpeg acotan la captura.
+    # V10: una captura nunca cambia la configuración del stream en vivo (antes llamaba a
+    # update_config y reiniciaba el MJPEG). Si el canal/subtipo pedido no es el del stream,
+    # capture_snapshot abre una conexión RTSP puntual. Pausa la inferencia en vivo.
     try:
         resultado = await ejecutor_ia.ejecutar(
             dahua_stream_manager.capture_snapshot,
             model,
             payload.pixels_per_cm,
             payload.validar_bordes,
+            payload.channel,
+            payload.subtype,
         )
     except IANoDisponible as exc:
         raise _http_503(exc)
@@ -964,6 +978,8 @@ async def estimar_peso_camara_rtsp(
             detail="No está configurada DAHUA_RTSP_URL en el servidor.",
         )
     await _validar_camara(rtsp_url, es_url=True)
+    if _canal_de_url_rtsp(rtsp_url) == CANAL_TERMICO:
+        raise _http_rechazo(RechazoVision("canal_termico", MENSAJE_CANAL_TERMICO))
 
     if payload.persistir:
         previa = await _comprobaciones_previas(

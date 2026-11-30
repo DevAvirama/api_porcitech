@@ -61,8 +61,10 @@ class PesajeCapturaEnVivoRequest(BaseModel):
     validar_bordes: bool = Field(
         False, description="Ignorado desde V8 (se acepta por compatibilidad): el borde se valida siempre"
     )
-    channel: Optional[int] = Field(1, ge=1, le=2)
-    subtype: Optional[int] = Field(0, ge=0, le=1)
+    channel: Optional[int] = Field(
+        1, ge=1, le=2, description="1 = óptico; 2 (térmico) → 422 canal_termico (V10). No cambia el stream en vivo."
+    )
+    subtype: Optional[int] = Field(0, ge=0, le=1, description="0 = principal; 1 = substream")
     id_local: Optional[UUID] = Field(None, description="UUID v4 del cliente para idempotencia (D1)")
 
 

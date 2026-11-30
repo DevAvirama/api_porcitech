@@ -201,12 +201,14 @@ def test_desde_camara_usa_el_fotograma_del_servidor(client, admin, dahua, guarda
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["origen"] == "camara"
+    # Siempre el stream principal óptico, aunque el MJPEG esté en el substream o el térmico (V10).
+    assert dahua.peticiones_fotograma == [{"channel": 1, "subtype": 0}]
     (args, kwargs), = guardados
     assert args[3] == "1280x720" and kwargs["origen"] == "camara"
 
 
 def test_desde_camara_sin_conexion_es_503(client, admin, dahua, guardados, monkeypatch):
-    def _sin_camara():
+    def _sin_camara(*args, **kwargs):
         raise ConnectionError("No se pudo conectar a la cámara Dahua.")
 
     monkeypatch.setattr(dahua, "obtener_fotograma", _sin_camara)
