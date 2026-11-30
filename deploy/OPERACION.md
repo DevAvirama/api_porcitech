@@ -390,6 +390,122 @@ JSON de calibración nuevo conserva los campos de antes (`pixels_per_cm_base1280
 `resolucion_calibracion`, …) y añade `camara_id`, `operador` y `origen`. La versión anterior
 vuelve a aplicar la calibración a todas las fuentes y a usar XGBoost si encuentra el archivo.
 
+## Despliegue de la Ola 5 (contracción de pesajes)
+
+Producción tiene tres usuarios y alrededor de 65 pesajes históricos. Completar la
+adopción de los clientes de la Ola 4, el drenado de las colas v1 y la
+recalibración de la Dahua antes de poner en marcha la API de la Ola 5.
+
+### Antes de la ventana de mantenimiento
+
+1. **Desplegar Web y distribuir el APK de la Ola 4.** Construir la Web desde la
+   versión aprobada de la Ola 4 y desplegarla con
+   `docker compose -f docker-compose.prod.yml up -d --no-deps --build frontend`.
+   Instalar el APK de esa versión y comprobar el inicio de sesión con los tres
+   usuarios. Conservar el APK que creó la cola de cada dispositivo hasta confirmar
+   la sincronización.
+2. **Drenar las colas offline v1 con la API anterior.** Conectar cada dispositivo y
+   sincronizar. Revisar pendientes, reintentos y errores de la migración v1→v2.
+   Contrastar en el servidor los pesajes sincronizados y sus `id_local`. Resolver
+   errores antes de seguir y conservar el respaldo local v1 hasta confirmar la
+   conciliación. Registrar versión instalada y saldo de pendientes por usuario.
+3. **Recalibrar la Dahua.** En el canal óptico 1, stream principal (`subtype=0`),
+   confirmar **1920×1080**. Colocar el ArUco plano, visible y medido en el piso
+   de la zona de pesaje. En la Web, un administrador usa «Calibrar desde cámara»
+   (`POST /api/v1/pesajes/calibrar-aruco`, `desde_camara=true` y
+   `tamano_marcador_cm` real). Confirmar `resolucion_captura=1920x1080`,
+   `camara_id=dahua_principal` y `origen=camara`. Confirmar en
+   `GET /api/v1/pesajes/calibracion` que la calibración quedó guardada y hacer
+   una captura de prueba en el mismo stream.
+
+### Ventana y cambio de versión
+
+4. **Congelar escrituras y respaldar.** Avisar a los tres usuarios de la hora de
+   corte y registrar la versión de Web y API, las variables de despliegue y el
+   conteo inicial. Desde la raíz de la VM, conservar la imagen anterior y copiar
+   la calibración mientras la API sigue activa. Guardar estos archivos con
+   acceso restringido.
+
+   ```bash
+   docker image tag "$(docker inspect --format '{{.Image}}' porcitech-api)" porcitech-api:pre-ola5
+   umask 077
+   mkdir -p respaldos
+   docker cp porcitech-api:/app/calibracion/calibracion_camara.json respaldos/pre-ola5.calibracion_camara.json
+   chmod 600 respaldos/pre-ola5.calibracion_camara.json
+   docker compose -f docker-compose.prod.yml stop api
+   porcitech-backend/deploy/respaldo_bd.sh
+   ```
+
+   El script hace `pg_dump -Fc` y verifica el catálogo con `pg_restore --list`.
+   Anotar la ruta del `.dump`, copiar fuera de la VM el respaldo con su checksum
+   y metadatos, y verificar el SHA-256. Con la API detenida, comparar el total y
+   el desglose por método con el inventario previo.
+
+   ```sql
+   SELECT metodo::text, count(*) FROM registro_pesos GROUP BY 1 ORDER BY 1;
+   SELECT count(*) FROM registro_pesos_idempotencia WHERE anulado_en IS NOT NULL;
+   ```
+
+5. **Desplegar la Ola 5.** Usar la revisión aprobada del backend. En
+   `docker-compose.prod.yml`, añadir estas entradas al entorno del servicio `api`
+   y revisar que el `.env` de la VM tenga los valores efectivos del corte.
+
+   ```yaml
+   environment:
+     - VISION_REQUIERE_ESCALA_MEDIDA=${VISION_REQUIERE_ESCALA_MEDIDA:-true}
+     - WEB_PESAJE_FOTO_HABILITADO=${WEB_PESAJE_FOTO_HABILITADO:-false}
+     - MOVIL_PESAJE_IA_PERSISTIR=${MOVIL_PESAJE_IA_PERSISTIR:-false}
+     - ZONA_HORARIA_GRANJA=${ZONA_HORARIA_GRANJA:-America/Bogota}
+   ```
+
+   ```bash
+   docker compose -f docker-compose.prod.yml up -d --no-deps --build api
+   docker compose -f docker-compose.prod.yml logs --tail=100 api
+   docker exec porcitech-api curl -fsS http://127.0.0.1:8000/health
+   ```
+
+   `scripts/init_db.py` aplica `scripts/init.sql` al arrancar la API. La
+   operación toma un bloqueo exclusivo y convierte los registros
+   `ia_vision` a `vision_ai` al sustituir el tipo. La comprobación evita repetir
+   la sustitución en arranques posteriores.
+
+6. **Verificar antes de reabrir a los usuarios.** Confirmar una API saludable,
+   la calibración cargada y el contrato con una sesión autorizada.
+
+   - `SELECT enum_range(NULL::metodo_pesaje_enum);` devuelve
+     `{manual,vision_ai,bascula_digital}`. Repetir los conteos del paso 4.
+     `vision_ai` debe sumar sus filas anteriores y las de `ia_vision`.
+   - `GET /api/v1/pesajes/limites` devuelve ambas flags de persistencia en
+     `false` y la zona configurada. Una foto con ArUco funciona con
+     `persistir=false`. Guardar una foto nueva por Web o móvil devuelve
+     `422 persistencia_ia_deshabilitada`. Confirmar que la Dahua puede estimar
+     con la calibración y que HUD y captura coinciden en el mismo fotograma.
+   - Probar un pesaje manual con `Z` u offset y una fecha sin zona
+     (`422 fecha_sin_zona_horaria`). Una captura nueva sin escala medida devuelve
+     `422 escala_no_determinable`.
+   - Verificar que el dashboard representa la ausencia de pesos o GMD con
+     `null` en la API. Registrar quién verificó el corte y cuándo se reanudó el uso.
+
+### Reversión desde el respaldo anterior al corte
+
+1. Detener la API con
+   `docker compose -f docker-compose.prod.yml stop api`. Conservar la BD posterior
+   al corte y registrar las operaciones que se aceptaron después del respaldo.
+2. Restaurar el `.dump` del paso 4 con
+   `porcitech-backend/deploy/restaurar_bd.sh <ruta-del-dump> --base porcitech_pre_ola5`.
+   El script verifica el respaldo, prepara TimescaleDB y restaura en la base nueva.
+   Comparar conteos y revisar el enum anterior antes de cambiar de base.
+3. Hacer el intercambio de bases descrito en el paso 3 de «Reemplazar producción
+   por una base restaurada». Usar `porcitech_pre_ola5` como base restaurada y
+   conservar la base de la Ola 5 bajo el nombre de la copia anterior. Recuperar
+   la configuración previa y copiar `pre-ola5.calibracion_camara.json` al volumen.
+4. Arrancar la imagen `porcitech-api:pre-ola5` contra la base restaurada.
+   En un archivo Compose auxiliar, fijar `services.api.image: porcitech-api:pre-ola5`
+   y arrancar con ambos archivos
+   (`docker compose -f docker-compose.prod.yml -f <archivo-auxiliar> up -d --no-build --no-deps api`).
+   Comprobar salud, acceso, pesaje manual y captura Dahua. Conciliar las
+   operaciones posteriores al respaldo con la copia retenida antes de reabrir.
+
 ## Inventario de tokens y credenciales
 
 ```bash

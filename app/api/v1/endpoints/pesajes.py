@@ -691,8 +691,6 @@ async def calibrar_con_aruco(
         operador=current_user.email,
         origen=origen,
     )
-    # V3: ya no se fija una escala global en el gestor; se descarta el override manual para
-    # que el HUD y las capturas lean la calibración nueva del archivo.
     # Auditoría de quién calibra (S3/A-02); el operador queda también en el JSON (V3).
     logger.warning(
         "Calibración ArUco aplicada por usuario=%s (%s, rol=%s) a la cámara %s (%s): %.3f px/cm, resolución=%s, marcador=%s",
