@@ -11,13 +11,12 @@ ancho y desnormalización por lado mayor, `pipeline.py:206-207` y `:403-406`).
 Se marcan `xfail(strict=True)`: cuando V1 (Ola 3) lo corrija, la prueba pasará
 y el modo estricto obligará a retirar la marca.
 """
-from types import SimpleNamespace
-
 import cv2
 import numpy as np
 import pytest
 
 from app.vision import pipeline
+from tests.yolo_falso import resultado_yolo_falso
 
 # Marcador grande para que el sesgo de ±1 px del detector (esquinas en el centro
 # del píxel de borde) quede por debajo de la tolerancia.
@@ -32,37 +31,8 @@ XFAIL_V01 = pytest.mark.xfail(
 )
 
 
-class _Tensor:
-    """Imita la interfaz `.cpu().numpy()` de los tensores de Ultralytics."""
-
-    def __init__(self, valor):
-        self._valor = np.asarray(valor, dtype=np.float32)
-
-    def cpu(self):
-        return self
-
-    def numpy(self):
-        return self._valor
-
-
-class _Boxes:
-    def __init__(self, xyxy, conf):
-        self.xyxy = [_Tensor(xyxy)]
-        self.conf = [_Tensor(conf)]
-
-    def __len__(self):
-        return len(self.xyxy)
-
-
 def _resultado_yolo_falso(contorno):
-    x1, y1 = contorno.min(axis=0)
-    x2, y2 = contorno.max(axis=0)
-    return [
-        SimpleNamespace(
-            boxes=_Boxes([x1, y1, x2, y2], 0.95),
-            masks=SimpleNamespace(xy=[contorno]),
-        )
-    ]
+    return resultado_yolo_falso([(contorno, 0.95)])
 
 
 def _escena_sintetica(ancho, alto, ppc, cerdo_vertical):

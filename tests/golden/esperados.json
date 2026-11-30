@@ -1,0 +1,207 @@
+{
+  "metadatos": {
+    "generado": "2026-11-30T01:11:52+00:00",
+    "commit_base": "4fbec6d",
+    "python": "3.14.10",
+    "opencv": "5.0.0",
+    "numpy": "2.5.2",
+    "xgboost": "3.4.1"
+  },
+  "escenas": {
+    "E01": {
+      "descripcion": "Cenital, tablero, 1280x720, engorde (Huxley)",
+      "resultado": {
+        "peso_estimado_kg": 124.34,
+        "peso_huxley_referencia_kg": 124.34,
+        "largo_cm": 116.24,
+        "ancho_cm": 34.41,
+        "ancho_toracico_cm": 34.41,
+        "area_cm2": 3328.82,
+        "pixels_per_cm_utilizado": 6.917,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "aruco_en_vivo",
+        "angulo_vista": "cenital",
+        "aruco_detectado": true,
+        "aruco_id": 13
+      }
+    },
+    "E02": {
+      "descripcion": "E01 con modelo XGBoost",
+      "resultado": {
+        "peso_estimado_kg": 122.42,
+        "peso_huxley_referencia_kg": 124.34,
+        "largo_cm": 116.24,
+        "ancho_cm": 34.41,
+        "ancho_toracico_cm": 34.41,
+        "area_cm2": 3328.82,
+        "pixels_per_cm_utilizado": 6.917,
+        "algoritmo_peso": "xgboost",
+        "metodo_calibracion": "aruco_en_vivo",
+        "angulo_vista": "cenital",
+        "aruco_detectado": true,
+        "aruco_id": 13
+      }
+    },
+    "E03": {
+      "descripcion": "Cenital, tablero, 1280x720, lechón",
+      "resultado": {
+        "peso_estimado_kg": 35.71,
+        "peso_huxley_referencia_kg": 35.71,
+        "largo_cm": 60.56,
+        "ancho_cm": 20.19,
+        "ancho_toracico_cm": 20.19,
+        "area_cm2": 1016.92,
+        "pixels_per_cm_utilizado": 8.917,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "aruco_en_vivo",
+        "angulo_vista": "cenital",
+        "aruco_detectado": true,
+        "aruco_id": 13
+      }
+    },
+    "E04": {
+      "descripcion": "Vertical 720x1280 con tablero (registra la distorsión V-01)",
+      "resultado": {
+        "peso_estimado_kg": 37.06,
+        "peso_huxley_referencia_kg": 37.06,
+        "largo_cm": 65.39,
+        "ancho_cm": 19.36,
+        "ancho_toracico_cm": 19.36,
+        "area_cm2": 1053.27,
+        "pixels_per_cm_utilizado": 12.296,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "aruco_en_vivo",
+        "angulo_vista": "cenital",
+        "aruco_detectado": true,
+        "aruco_id": 13
+      }
+    },
+    "E05": {
+      "descripcion": "Móvil 3024x4032, tablero, modo_movil",
+      "resultado": {
+        "peso_estimado_kg": 66.85,
+        "peso_huxley_referencia_kg": 66.85,
+        "largo_cm": 86.65,
+        "ancho_cm": 25.62,
+        "ancho_toracico_cm": 25.62,
+        "area_cm2": 1845.56,
+        "pixels_per_cm_utilizado": 23.889,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "aruco_en_vivo",
+        "angulo_vista": "cenital",
+        "aruco_detectado": true,
+        "aruco_id": 13
+      }
+    },
+    "E06": {
+      "descripcion": "Sin tablero, pixels_per_cm manual",
+      "resultado": {
+        "peso_estimado_kg": 121.25,
+        "peso_huxley_referencia_kg": 121.25,
+        "largo_cm": 114.86,
+        "ancho_cm": 34.0,
+        "ancho_toracico_cm": 34.0,
+        "area_cm2": 3250.06,
+        "pixels_per_cm_utilizado": 7.0,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "manual_parametro",
+        "angulo_vista": "cenital",
+        "aruco_detectado": false,
+        "aruco_id": null
+      }
+    },
+    "E07": {
+      "descripcion": "Sin tablero, calibración guardada 6.6",
+      "resultado": {
+        "peso_estimado_kg": 137.23,
+        "peso_huxley_referencia_kg": 137.23,
+        "largo_cm": 121.82,
+        "ancho_cm": 36.06,
+        "ancho_toracico_cm": 36.06,
+        "area_cm2": 3655.95,
+        "pixels_per_cm_utilizado": 6.6,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "aruco_guardado",
+        "angulo_vista": "cenital",
+        "aruco_detectado": false,
+        "aruco_id": 0
+      }
+    },
+    "E08": {
+      "descripcion": "Sin tablero, modo_movil (escala adaptativa)",
+      "resultado": {
+        "peso_estimado_kg": 48.08,
+        "peso_huxley_referencia_kg": 48.08,
+        "largo_cm": 74.0,
+        "ancho_cm": 21.91,
+        "ancho_toracico_cm": 21.91,
+        "area_cm2": 1349.08,
+        "pixels_per_cm_utilizado": 10.865,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "adaptativo_movil",
+        "angulo_vista": "cenital",
+        "aruco_detectado": false,
+        "aruco_id": null
+      }
+    },
+    "E09": {
+      "descripcion": "Silueta corta con angulo_vista=auto (factores lateral/oblicuo)",
+      "resultado": {
+        "peso_estimado_kg": 112.74,
+        "peso_huxley_referencia_kg": 112.74,
+        "largo_cm": 85.62,
+        "ancho_cm": 43.3,
+        "ancho_toracico_cm": 43.3,
+        "area_cm2": 3032.94,
+        "pixels_per_cm_utilizado": 6.917,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "aruco_en_vivo",
+        "angulo_vista": "lateral",
+        "aruco_detectado": true,
+        "aruco_id": 13
+      }
+    },
+    "E10": {
+      "descripcion": "Sin máscara: bbox x FACTOR_OCUPACION_DORSAL",
+      "resultado": {
+        "peso_estimado_kg": 113.01,
+        "peso_huxley_referencia_kg": 113.01,
+        "largo_cm": 116.24,
+        "ancho_cm": 34.41,
+        "ancho_toracico_cm": 31.66,
+        "area_cm2": 3039.83,
+        "pixels_per_cm_utilizado": 6.917,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "aruco_en_vivo",
+        "angulo_vista": "cenital",
+        "aruco_detectado": true,
+        "aruco_id": 13
+      }
+    },
+    "E11": {
+      "descripcion": "Dos cerdos: gana el de mayor confianza",
+      "resultado": {
+        "peso_estimado_kg": 79.2,
+        "peso_huxley_referencia_kg": 79.2,
+        "largo_cm": 91.52,
+        "ancho_cm": 28.47,
+        "ancho_toracico_cm": 28.47,
+        "area_cm2": 2168.04,
+        "pixels_per_cm_utilizado": 4.917,
+        "algoritmo_peso": "alomorfico_huxley",
+        "metodo_calibracion": "aruco_en_vivo",
+        "angulo_vista": "cenital",
+        "aruco_detectado": true,
+        "aruco_id": 13
+      }
+    },
+    "R01": {
+      "descripcion": "Cerdo tocando el borde con validar_bordes=True",
+      "error": "El porcino toca el borde del encuadre. Capture cuando esté centrado."
+    },
+    "R02": {
+      "descripcion": "Cerdo por debajo de MIN_AREA_PIXELES",
+      "error": "No se detectó ningún ejemplar porcino con tamaño suficiente en la imagen."
+    }
+  }
+}
