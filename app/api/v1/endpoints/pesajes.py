@@ -16,9 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.idempotency import lock_id_local
-from app.api.deps import get_current_user_optional, get_db, resolve_user_or_fallback
-from app.core.config import settings
-from app.core.security import decode_access_token
+from app.api.deps import (
+    get_current_user,
+    get_current_user_optional,
+    get_db,
+    get_usuario_stream,
+    resolve_user_or_fallback,
+)
+from app.core.security import STREAM_TICKET_TTL_SECONDS, create_stream_ticket
 from app.models.animal import Animal
 from app.models.corral import Corral
 from app.models.pesaje import RegistroPeso
@@ -52,6 +57,9 @@ from app.vision.dahua_stream import dahua_stream_manager
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+# Solo /stream/live: se registra sin la dependencia global de api.py porque el <img> del
+# MJPEG no envía cabeceras; se autentica con `get_usuario_stream` (ticket o Bearer). [S5]
+router_stream = APIRouter()
 
 
 # ---------------------------------------------------------------------------
@@ -193,22 +201,6 @@ def _validate_rtsp_url(rtsp_url: str) -> str:
         )
     _validate_camera_host(parsed.hostname)
     return rtsp_url
-
-
-def _ensure_stream_access(request: Request, current_user: Optional[Usuario]) -> None:
-    """En producción exige sesión JWT válida vía Bearer o cookie de sesión (<img src>)."""
-    if settings.ENVIRONMENT.lower() != "production":
-        return
-    if current_user is not None:
-        return
-    cookie_token = request.cookies.get("token") or request.cookies.get("porcitech_token")
-    if cookie_token and decode_access_token(cookie_token):
-        return
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Autenticación requerida para acceder al flujo de cámara en producción.",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
 
 
 def _encode_jpeg_b64(frame: Any, quality: int = 88) -> str:
@@ -389,7 +381,22 @@ async def estimar_peso_vision(
     return _construir_respuesta_vision(resultado, "archivo", persistencia)
 
 
-@router.get(
+@router.post(
+    "/stream/ticket",
+    summary="Emitir ticket de un solo propósito para el MJPEG en vivo",
+    description=(
+        "Devuelve un JWT `typ=stream_ticket` de 60 s para `GET /stream/live?ticket=...`. "
+        "Pedir uno nuevo cada vez que se monta o reconecta el <img>; no sirve en otros endpoints."
+    ),
+)
+async def emitir_stream_ticket(current_user: Usuario = Depends(get_current_user)) -> Dict[str, Any]:
+    return {
+        "ticket": create_stream_ticket(str(current_user.id)),
+        "expira_en_s": STREAM_TICKET_TTL_SECONDS,
+    }
+
+
+@router_stream.get(
     "/stream/live",
     summary="Streaming de video en vivo (MJPEG) desde la cámara Dahua con IA",
     description="Transmite un flujo multipart/x-mixed-replace JPEG en vivo con HUD e inferencia morfométrica en tiempo real.",
@@ -399,9 +406,8 @@ async def live_stream_dahua(
     channel: int = Query(1, ge=1, le=2, description="Canal (1=Óptico, 2=Térmico)"),
     subtype: int = Query(0, ge=0, le=1, description="Subtipo (0=Principal 1080P, 1=Substream fluido)"),
     pixels_per_cm: Optional[float] = Query(None, gt=1.0, le=100.0, description="Factor de calibración px/cm"),
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_usuario_stream),
 ):
-    _ensure_stream_access(request, current_user)
     model = getattr(request.app.state, "yolo_model", None) or getattr(request.app.state, "model", None)
     xgb_model = getattr(request.app.state, "xgb_model", None)
     if model and dahua_stream_manager.yolo_model is None:
@@ -435,9 +441,8 @@ async def live_stream_dahua(
 )
 async def get_stream_status(
     request: Request,
-    current_user: Optional[Usuario] = Depends(get_current_user_optional),
+    current_user: Usuario = Depends(get_current_user),
 ):
-    _ensure_stream_access(request, current_user)
     model = getattr(request.app.state, "yolo_model", None) or getattr(request.app.state, "model", None)
     xgb_model = getattr(request.app.state, "xgb_model", None)
     if model and dahua_stream_manager.yolo_model is None:

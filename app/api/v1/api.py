@@ -19,6 +19,7 @@ api_router = APIRouter()
 # S1/C-01: toda ruta exige sesión salvo las excepciones explícitas:
 # - auth: login, forgot-password y reset-password son públicas (me/logout ya exigen token).
 # - animales.router_publico: /animales/qr/{codigo} con ficha reducida sin sesión.
+# - pesajes.router_stream: /pesajes/stream/live exige ticket de stream o Bearer (S5).
 # - /status (abajo), y / y /health en main.py.
 # tests/test_autorizacion.py recorre todas las rutas y falla si una nueva queda abierta.
 PROTEGIDO = [Depends(get_current_user)]
@@ -30,6 +31,8 @@ api_router.include_router(corrales.router, prefix="/corrales", tags=["Corrales"]
 # El router público va antes para que /qr/... nunca lo capture una ruta protegida.
 api_router.include_router(animales.router_publico, prefix="/animales", tags=["Animales"])
 api_router.include_router(animales.router, prefix="/animales", tags=["Animales"], dependencies=PROTEGIDO)
+# /pesajes/stream/live se autentica con ticket de stream o Bearer (get_usuario_stream). [S5]
+api_router.include_router(pesajes.router_stream, prefix="/pesajes", tags=["Pesajes"])
 api_router.include_router(pesajes.router, prefix="/pesajes", tags=["Pesajes"], dependencies=PROTEGIDO)
 api_router.include_router(dashboard.router, prefix="/dashboard", tags=["Dashboard"], dependencies=PROTEGIDO)
 api_router.include_router(inventario.router, prefix="/inventario", tags=["Inventario"], dependencies=PROTEGIDO)

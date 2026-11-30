@@ -268,3 +268,58 @@ def test_s3_stream_live_no_modifica_pixels_per_cm(client, dahua, admin):
     assert resp.status_code == 200, resp.text
     cambios = [c for c in dahua.llamadas_update_config if c.get("pixels_per_cm") is not None]
     assert not cambios, f"Un GET de /stream/live cambió la calibración global: {cambios}"
+
+
+# ---------------------------------------------------------------------------
+# S5 · Ticket de stream (typ=stream_ticket, 60 s) para el <img> del MJPEG
+# ---------------------------------------------------------------------------
+def _ticket(client, usuario) -> str:
+    resp = client.post(f"{API}/pesajes/stream/ticket", headers=bearer(token_acceso(usuario)))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["expira_en_s"] == 60
+    return resp.json()["ticket"]
+
+
+def test_s5_ticket_exige_sesion(client):
+    assert client.post(f"{API}/pesajes/stream/ticket").status_code == 401
+
+
+def test_s5_stream_live_abre_con_ticket_sin_cabecera(client, dahua, admin):
+    resp = client.get(f"{API}/pesajes/stream/live", params={"ticket": _ticket(client, admin)})
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("multipart/x-mixed-replace")
+
+
+@pytest.mark.parametrize(
+    "metodo,ruta",
+    [("GET", "/auth/me"), ("GET", "/pesajes/stream/status"), ("GET", "/animales"), ("DELETE", "/pesajes/{id}")],
+)
+def test_s5_ticket_rechazado_en_otros_endpoints(client, db, admin, metodo, ruta):
+    ticket = _ticket(client, admin)
+    resp = client.request(metodo, _url(f"{API}{ruta}"), headers=bearer(ticket))
+    assert resp.status_code == 401, f"{metodo} {ruta} aceptó un ticket de stream ({resp.status_code})"
+
+
+def test_s5_ticket_vencido_rechazado(client, dahua, admin):
+    pasado = datetime.now(timezone.utc) - timedelta(seconds=120)
+    vencido = jwt.encode(
+        {"sub": str(admin.id), "typ": "stream_ticket", "iat": pasado, "exp": pasado + timedelta(seconds=60)},
+        settings.SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    resp = client.get(f"{API}/pesajes/stream/live", params={"ticket": vencido})
+    assert resp.status_code == 401, resp.text
+
+
+def test_s5_token_de_sesion_no_sirve_como_ticket(client, dahua, admin):
+    resp = client.get(f"{API}/pesajes/stream/live", params={"ticket": token_acceso(admin)})
+    assert resp.status_code == 401, resp.text
+
+
+def test_s5_cookie_de_sesion_ya_no_abre_el_stream(client, dahua, admin):
+    client.cookies.set("token", token_acceso(admin))
+    try:
+        resp = client.get(f"{API}/pesajes/stream/live")
+    finally:
+        client.cookies.clear()
+    assert resp.status_code == 401, resp.text

@@ -13,6 +13,10 @@ ALGORITHM = "HS256"
 # Claim `typ` (S2/A-01): cada JWT declara su propósito y solo se acepta donde corresponde.
 TYP_ACCESS = "access"
 TYP_PASSWORD_RESET = "password_reset"
+TYP_STREAM_TICKET = "stream_ticket"
+
+# Vigencia del ticket del MJPEG (S5/A-04): solo para abrir la conexión del <img>.
+STREAM_TICKET_TTL_SECONDS = 60
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -75,6 +79,30 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
     """
     payload = _decodificar_jwt(token)
     if not payload or payload.get("typ") != TYP_ACCESS or "purpose" in payload:
+        return None
+    return payload
+
+
+def create_stream_ticket(user_id: str) -> str:
+    """
+    Emite un ticket de un solo propósito (`typ=stream_ticket`, 60 s) para que el <img> del
+    MJPEG, que no puede enviar cabeceras, abra `/pesajes/stream/live?ticket=...`.
+    `decode_access_token` lo rechaza, así que no sirve en ningún otro endpoint.
+    """
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user_id),
+        "typ": TYP_STREAM_TICKET,
+        "iat": now,
+        "exp": now + timedelta(seconds=STREAM_TICKET_TTL_SECONDS),
+    }
+    return jwt.encode(payload, settings.SECRET_KEY, algorithm=ALGORITHM)
+
+
+def decode_stream_ticket(token: str) -> Optional[Dict[str, Any]]:
+    """Valida un ticket de stream vigente; None si es de otro propósito, vencido o inválido."""
+    payload = _decodificar_jwt(token)
+    if not payload or payload.get("typ") != TYP_STREAM_TICKET or not payload.get("sub"):
         return None
     return payload
 

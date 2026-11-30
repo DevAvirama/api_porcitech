@@ -1,13 +1,13 @@
 import logging
 import uuid
 from typing import AsyncGenerator, Callable, List, Optional
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.security import decode_access_token
+from app.core.security import decode_access_token, decode_stream_ticket
 from app.db.session import get_db
 from app.models.user import Usuario
 
@@ -134,6 +134,44 @@ async def get_current_user_optional(
     return None
 
 
+async def get_usuario_stream(
+    ticket: Optional[str] = Query(None, description="Ticket de stream (POST /pesajes/stream/ticket), 60 s"),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_security_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> Usuario:
+    """
+    Autenticación del MJPEG (S5/A-04). El <img> no puede enviar cabeceras: usa `?ticket=`
+    (typ=stream_ticket, 60 s). Un cliente que sí puede, envía `Authorization: Bearer`.
+    El ticket solo se valida al abrir la conexión; un token de sesión en `?ticket=` se rechaza.
+    """
+    no_autorizado = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Ticket de stream inválido o vencido",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if ticket:
+        payload = decode_stream_ticket(ticket)
+    elif credentials and credentials.credentials:
+        payload = decode_access_token(credentials.credentials)
+    else:
+        payload = None
+    if not payload:
+        raise no_autorizado
+
+    try:
+        user_uuid = uuid.UUID(str(payload.get("sub")))
+    except ValueError:
+        raise no_autorizado
+
+    result = await db.execute(
+        select(Usuario).where(Usuario.id == user_uuid, Usuario.deleted_at.is_(None))
+    )
+    user = result.scalar_one_or_none()
+    if not user or not user.activo:
+        raise no_autorizado
+    return user
+
+
 async def resolve_user_or_fallback(
     db: AsyncSession,
     current_user: Optional[Usuario] = None,
@@ -182,6 +220,7 @@ __all__ = [
     "get_db",
     "get_current_user",
     "get_current_user_optional",
+    "get_usuario_stream",
     "resolve_user_or_fallback",
     "require_roles",
     "security_scheme",
