@@ -74,12 +74,22 @@ docker exec porcitech-db dropdb -U postgres porcitech_restaurada_<fecha>
 
 ### Versión de TimescaleDB
 
-La imagen es `timescale/timescaledb:latest-pg16`: un `docker compose pull` puede subir la
-versión de la extensión. Un respaldo solo se restaura con una imagen que traiga su versión
-(el `.txt` la indica en `timescaledb_version`). Si el script la rechaza, levantar un
-contenedor temporal con una etiqueta fija que la incluya (por ejemplo
-`timescale/timescaledb:<version>-pg16`) y restaurar ahí. Fijar la etiqueta en los compose
-está pendiente para la Ola 1.
+Desde la Ola 1 (O1) los compose fijan la imagen que corre en producción, por etiqueta **y**
+digest:
+
+```
+timescale/timescaledb:2.32.0-pg16@sha256:2f87efeaec6fbdd3ba4a6993b921c05d069cd8e980792cb23c7c5f32a6fe68a7
+```
+
+(PostgreSQL 16.15, extensión `timescaledb` 2.32.0). Con el digest, `docker compose pull` ya no
+cambia la versión por sorpresa. Un respaldo solo se restaura con una imagen que traiga su
+versión (el `.txt` la indica en `timescaledb_version`); si el script la rechaza, levantar un
+contenedor temporal con `timescale/timescaledb:<version>-pg16` y restaurar ahí.
+
+Subir de versión es una migración planificada: respaldo → cambiar etiqueta y digest en
+`deploy/docker-compose.yml` y `docker-compose.prod.yml` → `docker compose -f docker-compose.prod.yml up -d db`
+→ `docker exec -it porcitech-db psql -X -U postgres -d porcitech_db -c "ALTER EXTENSION timescaledb UPDATE;"`
+→ comprobar con `SELECT extversion FROM pg_extension WHERE extname = 'timescaledb';`.
 
 ### Reemplazar producción por una base restaurada (manual)
 

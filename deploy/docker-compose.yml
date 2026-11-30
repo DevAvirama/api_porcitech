@@ -12,7 +12,9 @@ services:
   # 1. BASE DE DATOS (PostgreSQL 16 + TimescaleDB)
   # =============================================================
   db:
-    image: timescale/timescaledb:latest-pg16
+    # O1: versión fijada (la que corre en producción: PG 16.15 + timescaledb 2.32.0).
+    # Subirla es una migración: respaldo + `ALTER EXTENSION timescaledb UPDATE` (ver deploy/OPERACION.md).
+    image: timescale/timescaledb:2.32.0-pg16@sha256:2f87efeaec6fbdd3ba4a6993b921c05d069cd8e980792cb23c7c5f32a6fe68a7
     container_name: porcitech-db
     restart: unless-stopped
     environment:
@@ -111,6 +113,6 @@ services:
     environment:
       - TZ=America/Bogota
     ports:
-      - "0.0.0.0:8001:8001"
+      - "127.0.0.1:8001:8001"  # vision-artificial es solo de laboratorio (S10)
     networks:
       - porcitech-net
