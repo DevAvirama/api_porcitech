@@ -1,7 +1,7 @@
 from app.models.user import Usuario
 from app.models.corral import Corral
 from app.models.animal import Animal
-from app.models.pesaje import RegistroPeso
+from app.models.pesaje import RegistroPeso, RegistroPesoIdempotencia
 from app.models.inventario import (
     InventarioCategoria,
     InventarioItem,
@@ -27,6 +27,7 @@ __all__ = [
     "CorralCicloSanitario",
     "Animal",
     "RegistroPeso",
+    "RegistroPesoIdempotencia",
     "InventarioCategoria",
     "InventarioItem",
     "InventarioLote",
