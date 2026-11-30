@@ -51,6 +51,20 @@ class Settings(BaseSettings):
     FACTOR_OCUPACION_DORSAL: float = 0.76
 
     # =========================================================================
+    # Feature flags de visión (PLAN_MEJORAS §3). Los valores por defecto
+    # preservan la conducta actual; todavía ningún código las consulta.
+    # =========================================================================
+    # V2 / Ola 5: sin referencia medida (ArUco/tablero) responder 422
+    # `escala_no_determinable` en lugar de usar escala adaptativa o de fábrica.
+    VISION_REQUIERE_ESCALA_MEDIDA: bool = False
+    # V11: pestaña de pesaje por foto subida en la web. Pasa a false en V11 y
+    # solo vuelve a true tras superar la puerta T2.
+    WEB_PESAJE_FOTO_HABILITADO: bool = True
+    # V11 / D3: el móvil guarda el peso estimado por IA como registro `vision_ai`.
+    # En false el móvil pasa a modo recolección (foto + peso de báscula).
+    MOVIL_PESAJE_IA_PERSISTIR: bool = True
+
+    # =========================================================================
     # Configuración SMTP Transaccional y Recuperación de Contraseña (HU02)
     # =========================================================================
     SMTP_HOST: str = ""

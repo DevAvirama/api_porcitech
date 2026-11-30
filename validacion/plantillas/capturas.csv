@@ -1,0 +1,1 @@
+id_sesion;id_captura;id_animal;peso_bascula_kg;hora_bascula_utc;hora_captura_utc;alimento_entre;canal;dispositivo_o_camara;resolucion;focal_mm;orientacion;distancia_m;inclinacion_deg;theta_pnp_deg;postura;repeticion;escena_rechazo;altura_lomo_cm;peso_estimado_kg;aceptado;motivo_rechazo;metodo_calibracion;pixels_per_cm;version_pipeline;version_modelo;ruta_foto;observaciones
