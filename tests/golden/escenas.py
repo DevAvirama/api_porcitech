@@ -99,7 +99,7 @@ ESCENAS: Tuple[Escena, ...] = (
            kwargs={"camara_id": "dahua_principal"}),
     Escena("E08", "Sin tablero, modo_movil (escala adaptativa)", 1280, 720, 7.0,
            (Cerdo("engorde", (640, 360)),), tablero=False, kwargs={"modo_movil": True}),
-    Escena("E09", "Silueta corta con angulo_vista=auto (factores lateral/oblicuo)", 1280, 720, 7.0,
+    Escena("E09", "Silueta corta con angulo_vista=auto (V6: cenital, sin factores de vista)", 1280, 720, 7.0,
            (Cerdo("corto", (820, 400)),), kwargs={"angulo_vista": "auto"}),
     Escena("E10", "Sin máscara: bbox x FACTOR_OCUPACION_DORSAL", 1280, 720, 7.0,
            (Cerdo("engorde", (820, 420)),), con_mascara=False),
@@ -109,6 +109,8 @@ ESCENAS: Tuple[Escena, ...] = (
            (Cerdo("engorde", (1000, 420)),), kwargs={"validar_bordes": True}, error="toca el borde"),
     Escena("R02", "Cerdo por debajo de MIN_AREA_PIXELES", 1280, 720, 5.0,
            (Cerdo("diminuto", (800, 400)),), error="tamaño suficiente"),
+    Escena("R04", "Vista lateral explícita (V6: vista_no_cenital)", 1280, 720, 7.0,
+           (Cerdo("engorde", (820, 420)),), kwargs={"angulo_vista": "lateral"}, error="vista cenital"),
 )
 
 ESCENAS_POR_ID = {e.id: e for e in ESCENAS}

@@ -52,6 +52,7 @@ from app.vision.pipeline import (
     RESOLUCION_NOMINAL_CAMARA_FIJA,
     ImagenDemasiadoGrande,
     RechazoVision,
+    normalizar_angulo_vista,
     aspecto_compatible,
     camara_de_calibracion,
     cargar_calibracion_persistente,
@@ -687,16 +688,22 @@ async def calibrar_con_aruco(
     "/vision",
     response_model=PesajeVisionResponse,
     summary="Estimar peso desde fotografía (UploadFile)",
-    description="Decodifica la imagen en RAM, detecta ArUco para calibración cm/px, segmenta con YOLO y estima el peso con XGBoost/Huxley.",
+    description=(
+        "Decodifica la imagen en RAM, detecta ArUco para calibración cm/px, segmenta con YOLO y estima el peso. "
+        "Solo vista cenital (V6); los rechazos responden 422 {detail, codigo, motivo_rechazo}."
+    ),
 )
 async def estimar_peso_vision(
     request: Request,
-    file: UploadFile = File(..., description="Fotografía del cerdo desde cualquier ángulo"),
+    file: UploadFile = File(..., description="Fotografía cenital (desde arriba) del cerdo completo"),
     id_cerdo: Optional[uuid.UUID] = Form(None),
     corral_id: Optional[uuid.UUID] = Form(None),
     pixels_per_cm: Optional[float] = Form(None),
     tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM, gt=1.0, le=100.0, description="Lado del marcador ArUco en cm (1, 100]"),
-    angulo_vista: str = Form("auto"),
+    angulo_vista: str = Form(
+        "auto",
+        description="Solo vista cenital (V6): 'auto' | 'cenital' | 'superior'; 'lateral' u 'oblicuo' → 422 vista_no_cenital",
+    ),
     modo_movil: bool = Form(False),
     marcador_requerido: bool = Form(
         False,
@@ -719,6 +726,11 @@ async def estimar_peso_vision(
 
     if pixels_per_cm is not None and not (1.0 < pixels_per_cm <= 100.0):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="pixels_per_cm debe estar en (1, 100].")
+
+    try:
+        normalizar_angulo_vista(angulo_vista)  # V6: rechazo inmediato, sin leer la imagen ni invocar YOLO
+    except RechazoVision as exc:
+        raise _http_rechazo(exc)
 
     fuente_captura = (fuente_captura or "").strip().lower() or fuente_por_defecto_subida(modo_movil)
     if fuente_captura not in FUENTES_SUBIDA:

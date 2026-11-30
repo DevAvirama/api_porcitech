@@ -111,7 +111,7 @@ class PesajeVisionResponse(BaseModel):
             "'adaptativo_movil' | 'fabrica_cenital' | 'no_registrado' (reintento de un pesaje anterior a la Ola 2)"
         ),
     )
-    angulo_vista: Optional[str] = Field(None, description="'cenital' | 'oblicuo' | 'lateral'")
+    angulo_vista: Optional[str] = Field(None, description="Siempre 'cenital' (V6: las vistas lateral u oblicua se rechazan con 422)")
     pixels_per_cm_utilizado: Optional[float] = None
     aruco_detectado: bool = False
     aruco_id: Optional[int] = None

@@ -1,7 +1,7 @@
 {
   "metadatos": {
-    "generado": "2026-11-30T16:04:46+00:00",
-    "commit_base": "8487dcb",
+    "generado": "2026-11-30T16:20:40+00:00",
+    "commit_base": "4884eac",
     "python": "3.14.10",
     "opencv": "5.0.0",
     "numpy": "2.5.2",
@@ -145,18 +145,18 @@
       }
     },
     "E09": {
-      "descripcion": "Silueta corta con angulo_vista=auto (factores lateral/oblicuo)",
+      "descripcion": "Silueta corta con angulo_vista=auto (V6: cenital, sin factores de vista)",
       "resultado": {
-        "peso_estimado_kg": 112.74,
-        "peso_huxley_referencia_kg": 112.74,
-        "largo_cm": 85.62,
-        "ancho_cm": 43.3,
-        "ancho_toracico_cm": 43.3,
-        "area_cm2": 3032.94,
+        "peso_estimado_kg": 159.28,
+        "peso_huxley_referencia_kg": 159.28,
+        "largo_cm": 91.08,
+        "ancho_cm": 55.52,
+        "ancho_toracico_cm": 55.52,
+        "area_cm2": 4212.41,
         "pixels_per_cm_utilizado": 6.917,
         "algoritmo_peso": "alomorfico_huxley",
         "metodo_calibracion": "aruco_en_vivo",
-        "angulo_vista": "lateral",
+        "angulo_vista": "cenital",
         "aruco_detectado": true,
         "aruco_id": 13
       }
@@ -202,6 +202,10 @@
     "R02": {
       "descripcion": "Cerdo por debajo de MIN_AREA_PIXELES",
       "error": "No se detectó ningún ejemplar porcino con tamaño suficiente en la imagen."
+    },
+    "R04": {
+      "descripcion": "Vista lateral explícita (V6: vista_no_cenital)",
+      "error": "La vista 'lateral' no permite estimar el peso: tome la foto desde arriba (vista cenital), con el cerdo completo y el lomo de frente a la cámara."
     }
   }
 }

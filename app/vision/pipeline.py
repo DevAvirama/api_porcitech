@@ -547,52 +547,30 @@ def _estimar_peso_hibrido(
     }
 
 
-_VIEWPOINT_FACTORS: Dict[str, Tuple[float, float, float]] = {
-    # (area_factor, width_factor, length_factor) para normalizar silueta a vista dorsal equivalente
-    "cenital": (1.00, 1.00, 1.00),
-    "oblicuo": (0.84, 0.87, 0.96),
-    "lateral": (0.72, 0.78, 0.94),
-}
+# V6 / V-07, P0-5: solo vista cenital. Se eliminaron los factores 0.84/0.72 que "convertían"
+# una silueta lateral u oblicua en dorsal y la autoclasificación de la vista: no hay forma
+# física de obtener el área dorsal desde otra vista con un factor fijo.
+ALIAS_VISTA_CENITAL = frozenset({"", "auto", "cenital", "superior", "top", "dorsal"})
+ALIAS_VISTA_NO_CENITAL = frozenset(
+    {"lateral", "perfil", "side", "oblicuo", "3/4", "tres_cuartos", "diagonal", "libre"}
+)
 
 
-def _normalizar_angulo_vista(angulo: Optional[str]) -> str:
-    clean = (angulo or "auto").strip().lower()
-    if clean in ("cenital", "superior", "top", "dorsal"):
-        return "cenital"
-    if clean in ("lateral", "perfil", "side"):
-        return "lateral"
-    if clean in ("oblicuo", "3/4", "tres_cuartos", "diagonal", "libre"):
-        return "oblicuo"
-    return "auto"
+def normalizar_angulo_vista(angulo: Optional[str]) -> str:
+    """Devuelve "cenital" o lanza RechazoVision("vista_no_cenital") para una vista lateral u oblicua.
 
-
-def _inferir_angulo_vista(
-    requested: str,
-    contorno_pts: Optional[np.ndarray],
-    area_px2: float,
-    largo_px: float,
-    ancho_px: float,
-) -> str:
-    """Clasifica si la captura es cenital, oblicua o lateral a partir de la geometría del contorno."""
-    if requested != "auto":
-        return requested
-
-    ratio = largo_px / max(ancho_px, 1.0)
-    solidez = 0.88
-    if contorno_pts is not None and len(contorno_pts) >= 5:
-        try:
-            hull = cv2.convexHull(contorno_pts)
-            hull_area = float(cv2.contourArea(hull))
-            if hull_area > 0:
-                solidez = area_px2 / hull_area
-        except Exception:
-            pass
-
-    if solidez < 0.79 or ratio < 1.85:
-        return "lateral"
-    if solidez >= 0.84 and ratio >= 2.15:
-        return "cenital"
-    return "oblicuo"
+    `auto`, `superior`, nulo y cualquier valor no reconocido se tratan como cenital.
+    """
+    limpio = (angulo or "").strip().lower()
+    if limpio in ALIAS_VISTA_NO_CENITAL:
+        raise RechazoVision(
+            "vista_no_cenital",
+            f"La vista '{angulo}' no permite estimar el peso: tome la foto desde arriba (vista cenital), "
+            "con el cerdo completo y el lomo de frente a la cámara.",
+        )
+    if limpio not in ALIAS_VISTA_CENITAL:
+        logger.warning("angulo_vista no reconocido %r; se trata como cenital.", angulo)
+    return "cenital"
 
 
 def ejecutar_inferencia_morfometrica_sync(
@@ -616,8 +594,8 @@ def ejecutar_inferencia_morfometrica_sync(
     (422 `marcador_no_detectado`) en vez de degradar en silencio a otra escala (V9).
     """
     alto_orig, ancho_orig = img_bgr.shape[:2]
+    angulo_final = normalizar_angulo_vista(angulo_vista)  # V6: 422 vista_no_cenital antes de todo
     img_anotada = img_bgr.copy()
-    angulo_solicitado = _normalizar_angulo_vista(angulo_vista)
 
     # 1. Escala métrica (V1): una sola función para todos los canales.
     escala = resolver_escala(
@@ -714,23 +692,12 @@ def ejecutar_inferencia_morfometrica_sync(
             ancho_torax_px = float(ancho_px * 0.92)
             momentos_hu = [0.0] * 7
 
-        angulo_detectado = _inferir_angulo_vista(
-            angulo_solicitado,
-            contorno_pts,
-            area_px2,
-            largo_px,
-            ancho_px,
-        )
-        area_factor, width_factor, length_factor = _VIEWPOINT_FACTORS.get(
-            angulo_detectado,
-            _VIEWPOINT_FACTORS["cenital"],
-        )
-
-        # En captura móvil sin referencia física en escena, ajusta distancia si el operario disparó muy cerca o muy lejos
+        # Escala adaptativa heredada (solo móvil sin referencia y con la flag de V2 apagada;
+        # se elimina en la Ola 5): ajusta la escala si el largo implícito sale de 58–132 cm.
         ppc_local = pixels_per_cm_efectivo
         metodo_local = metodo_calibracion
-        if (modo_movil or angulo_detectado != "cenital") and not aruco_detectado and pixels_per_cm_override is None:
-            largo_norm_1280 = (largo_px * length_factor) / max(factor_resolucion, 0.25)
+        if modo_movil and not aruco_detectado and pixels_per_cm_override is None:
+            largo_norm_1280 = largo_px / max(factor_resolucion, 0.25)
             largo_implicito_cm = largo_norm_1280 / max(base_ppc, 0.1)
             if largo_implicito_cm > 132.0:
                 ppc_local = (largo_norm_1280 / 118.0) * factor_resolucion
@@ -739,10 +706,10 @@ def ejecutar_inferencia_morfometrica_sync(
                 ppc_local = (largo_norm_1280 / 74.0) * factor_resolucion
                 metodo_local = "adaptativo_movil"
 
-        largo_cm = round((largo_px * length_factor) / ppc_local, 2)
-        ancho_cm = round((ancho_px * width_factor) / ppc_local, 2)
-        ancho_toracico_cm = round((ancho_torax_px * width_factor) / ppc_local, 2)
-        area_cm2 = round((area_px2 * area_factor) / (ppc_local ** 2), 2)
+        largo_cm = round(largo_px / ppc_local, 2)
+        ancho_cm = round(ancho_px / ppc_local, 2)
+        ancho_toracico_cm = round(ancho_torax_px / ppc_local, 2)
+        area_cm2 = round(area_px2 / (ppc_local ** 2), 2)
         ratio_aspecto = round(largo_cm / max(ancho_cm, 0.01), 2)
 
         vector_xgboost = [
@@ -771,7 +738,7 @@ def ejecutar_inferencia_morfometrica_sync(
                 "ancho_cm": ancho_cm,
                 "ancho_toracico_cm": ancho_toracico_cm,
                 "ratio_aspecto": ratio_aspecto,
-                "angulo_vista": angulo_detectado,
+                "angulo_vista": angulo_final,
                 "metodo_calibracion": metodo_local,
                 "ppc_efectivo": ppc_local,
                 "x1": x1,
@@ -817,7 +784,6 @@ def ejecutar_inferencia_morfometrica_sync(
     imagen_base64 = f"data:image/jpeg;base64,{base64.b64encode(buffer_jpg).decode('utf-8')}"
     ppc_final = float(principal.get("ppc_efectivo", pixels_per_cm_efectivo))
     metodo_final = str(principal.get("metodo_calibracion", metodo_calibracion))
-    angulo_final = str(principal.get("angulo_vista", "cenital"))
 
     return {
         "peso_estimado_kg": principal["peso_estimado_kg"],
