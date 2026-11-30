@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps, JpegImagePlugin, PngImagePlugin, UnidentifiedImageError
 from ultralytics import YOLO
 
 from app.core.config import settings
@@ -288,10 +288,12 @@ def decodificar_bytes_imagen_sync(
     por el ancho (V1), así que reducirla no cambia las medidas en cm (solo su resolución).
     """
     formato = detectar_formato_imagen(file_bytes)
+    # El lector global de Pillow que parchea Ultralytics intenta activar HEIF en errores.
+    abrir_imagen = JpegImagePlugin.JpegImageFile if formato == "JPEG" else PngImagePlugin.PngImageFile
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(file_bytes), formats=[formato]) as pil_img:
+            with io.BytesIO(file_bytes) as archivo, abrir_imagen(archivo) as pil_img:
                 ancho, alto = pil_img.size
                 if ancho <= 0 or alto <= 0:
                     raise ImagenNoValida("La imagen enviada no tiene dimensiones válidas.")
