@@ -34,7 +34,7 @@ async def get_dashboard_kpis(
         WITH metricas_animales AS (
             SELECT 
                 COUNT(*) FILTER (WHERE deleted_at IS NULL AND estado NOT IN ('muerto', 'vendido', 'descarte')) AS total_activos,
-                COALESCE(AVG(peso_actual_kg) FILTER (WHERE deleted_at IS NULL AND estado NOT IN ('muerto', 'vendido', 'descarte') AND peso_actual_kg > 0), 0) AS peso_promedio,
+                AVG(peso_actual_kg) FILTER (WHERE deleted_at IS NULL AND estado NOT IN ('muerto', 'vendido', 'descarte') AND peso_actual_kg > 0) AS peso_promedio,
                 COUNT(*) FILTER (WHERE corral_id IS NOT NULL AND deleted_at IS NULL AND estado NOT IN ('muerto', 'vendido', 'descarte')) AS asignados
             FROM animales
         ),
@@ -72,10 +72,7 @@ async def get_dashboard_kpis(
             WHERE peso_anterior_kg IS NOT NULL
         ),
         metrica_gmd AS (
-            SELECT COALESCE(
-                AVG(gmd_diaria) FILTER (WHERE gmd_diaria > 0 AND gmd_diaria <= 2.0),
-                0.81
-            ) AS gmd_promedio
+            SELECT AVG(gmd_diaria) FILTER (WHERE gmd_diaria > 0 AND gmd_diaria <= 2.0) AS gmd_promedio
             FROM calculos_gmd
         ),
         metrica_sanidad AS (
@@ -111,12 +108,11 @@ async def get_dashboard_kpis(
     kpis = res_kpis.mappings().first() or {}
 
     total_animales = int(kpis.get("total_activos") or 0)
-    peso_promedio_granja_kg = round(float(kpis.get("peso_promedio") or 0.0), 2)
+    peso_promedio = kpis.get("peso_promedio")
     total_corrales_activos = int(kpis.get("total_corrales") or 0)
     capacidad_total = int(kpis.get("capacidad_total") or 0)
     animales_asignados = int(kpis.get("asignados") or 0)
-    gmd_val = kpis.get("gmd_promedio")
-    gmd_promedio_kg = round(float(gmd_val if gmd_val is not None else 0.81), 2)
+    gmd_promedio = kpis.get("gmd_promedio")
     alertas_sanitarias = int(kpis.get("alertas_sanitarias") or 0)
     alertas_inventario_stock = int(kpis.get("alertas_stock") or 0)
 
@@ -152,8 +148,8 @@ async def get_dashboard_kpis(
     return DashboardKPIsResponse(
         total_animales=total_animales,
         total_corrales_activos=total_corrales_activos,
-        peso_promedio_granja_kg=peso_promedio_granja_kg,
-        gmd_promedio_kg=gmd_promedio_kg,
+        peso_promedio_granja_kg=round(float(peso_promedio), 2) if peso_promedio is not None else None,
+        gmd_promedio_kg=round(float(gmd_promedio), 2) if gmd_promedio is not None else None,
         alertas_sanitarias=alertas_sanitarias,
         alertas_inventario_stock=alertas_inventario_stock,
         tasa_ocupacion_porcentaje=tasa_ocupacion_porcentaje,

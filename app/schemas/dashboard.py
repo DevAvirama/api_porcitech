@@ -6,8 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field
 class DashboardKPIsResponse(BaseModel):
     total_animales: int = Field(..., description="Total de cerdos activos en la granja")
     total_corrales_activos: int = Field(..., description="Cantidad de corrales activos")
-    peso_promedio_granja_kg: float = Field(..., description="Peso promedio actual de los animales en la granja")
-    gmd_promedio_kg: float = Field(..., description="Ganancia Media Diaria promedio en kg/día")
+    peso_promedio_granja_kg: Optional[float] = Field(..., description="Peso promedio actual en kg, null sin datos")
+    gmd_promedio_kg: Optional[float] = Field(..., description="Ganancia Media Diaria promedio en kg/día, null sin datos")
     alertas_sanitarias: int = Field(..., description="Cantidad de tratamientos con retiro farmacológico activo")
     alertas_inventario_stock: int = Field(..., description="Cantidad de referencias con stock crítico")
     tasa_ocupacion_porcentaje: float = Field(..., description="Porcentaje de ocupación de corrales activos")

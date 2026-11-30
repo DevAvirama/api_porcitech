@@ -19,6 +19,7 @@ import numpy as np
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.dml import Delete
+from sqlalchemy.sql.elements import Null
 
 from app.core.security import create_password_reset_token, create_session_token
 from app.models.animal import Animal
@@ -124,10 +125,16 @@ class FakeSession:
         if entidad is None or descripciones[0].get("expr") is not entidad:
             return FakeResult([])
         filtros = _filtros(stmt)
+        campos_nulos = [
+            criterio.left.key
+            for criterio in stmt._where_criteria
+            if getattr(criterio, "operator", None) is operators.is_ and isinstance(criterio.right, Null)
+        ]
         filas = [
             obj for obj in self.objetos.get(entidad, [])
             if getattr(obj, "deleted_at", None) is None
             and all(_coincide(f, _valores_columnas(obj)) for f in filtros)
+            and all(getattr(obj, campo) is None for campo in campos_nulos)
         ]
         filas = _ordenar(filas, getattr(stmt, "_order_by_clauses", ()))
         limite = getattr(stmt, "_limit", None)

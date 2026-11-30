@@ -92,6 +92,23 @@ def test_usa_el_pesaje_mas_reciente_por_tiempo_no_el_ultimo_insertado():
     assert animal.peso_actual_kg == Decimal("95.25")
 
 
+@pytest.mark.parametrize("con_pesaje_bascula", [True, False])
+def test_ignora_la_estimacion_enlazada_a_bascula(con_pesaje_bascula):
+    db = FakeSession()
+    corral = nuevo_corral()
+    animal = nuevo_animal(corral)
+    bascula = _pesaje(animal, corral, ANTIGUO, 83.0)
+    evidencia = _pesaje(animal, corral, RECIENTE, 125.0, id_pesaje_bascula=bascula.id_registro)
+    evidencia.metodo = "vision_ai"
+    db.sembrar(animal, evidencia)
+    if con_pesaje_bascula:
+        db.sembrar(bascula)
+
+    esperado = Decimal("83.00") if con_pesaje_bascula else None
+    assert asyncio.run(recalcular_peso_actual(db, animal.id)) == esperado
+    assert animal.peso_actual_kg == esperado
+
+
 def test_redondea_a_dos_decimales():
     db = FakeSession()
     corral = nuevo_corral()
