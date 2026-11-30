@@ -44,6 +44,7 @@ from app.vision.pipeline import (
     DEFAULT_MARKER_SIZE_CM,
     DEFAULT_PIXELS_PER_CM_AT_1280,
     PESO_MAXIMO_FISIOLOGICO_KG,
+    ImagenDemasiadoGrande,
     cargar_calibracion_persistente,
     decodificar_bytes_imagen_sync,
     detectar_marcador_aruco,
@@ -170,6 +171,27 @@ def _construir_respuesta_vision(
 MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 
 
+async def _leer_y_decodificar_imagen(file: UploadFile) -> Any:
+    """Lee la subida con tope de bytes y la decodifica fuera del event loop (S6/A-08).
+
+    400 vacía · 413 >15 MB o >40 MP · 422 si no es JPEG/PNG real (número mágico).
+    """
+    contenido = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
+    if not contenido:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El archivo de imagen está vacío.")
+    if len(contenido) > MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="La imagen supera el tamaño máximo permitido (15 MB).",
+        )
+    try:
+        return await asyncio.to_thread(decodificar_bytes_imagen_sync, contenido)
+    except ImagenDemasiadoGrande as exc:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+
 async def _validar_camara(valor: str, *, es_url: bool = False) -> str:
     """Allowlist de cámaras (S4/A-03) con resolución DNS fuera del event loop; 422 si no está."""
     try:
@@ -225,16 +247,7 @@ async def calibrar_con_aruco(
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(SOLO_ADMIN),
 ) -> CalibracionArUcoResponse:
-    contenido = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
-    if not contenido:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El archivo de imagen está vacío.")
-    if len(contenido) > MAX_IMAGE_UPLOAD_BYTES:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="La imagen supera los 15 MB.")
-
-    try:
-        frame = await asyncio.to_thread(decodificar_bytes_imagen_sync, contenido)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    frame = await _leer_y_decodificar_imagen(file)
 
     resultado = await asyncio.to_thread(detectar_marcador_aruco, frame, tamano_marcador_cm, None, True)
     if resultado is None:
@@ -315,18 +328,10 @@ async def estimar_peso_vision(
 
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
-    contenido = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
-    if not contenido:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El archivo de imagen está vacío.")
-    if len(contenido) > MAX_IMAGE_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="La imagen supera el tamaño máximo permitido (15 MB).",
-        )
+    img_bgr = await _leer_y_decodificar_imagen(file)
 
     yolo_lock: Optional[asyncio.Lock] = getattr(request.app.state, "yolo_lock", None)
     try:
-        img_bgr = await asyncio.to_thread(decodificar_bytes_imagen_sync, contenido)
         if yolo_lock is not None:
             async with yolo_lock:
                 resultado = await asyncio.to_thread(
