@@ -21,6 +21,9 @@ from app.models.pesaje import RegistroPeso
 from app.schemas.pesaje import PesajeManualCreate
 from tests.fakes import bearer, nuevo_animal, nuevo_corral, nuevo_usuario, token_acceso
 
+pytestmark = pytest.mark.usefixtures("persistencia_ia_habilitada")
+
+
 BOGOTA = ZoneInfo("America/Bogota")
 LOGGER = "app.core.fechas"
 

@@ -240,7 +240,9 @@ class LimitesPesajeResponse(BaseModel):
     peso_min_kg: float = Field(..., description="Peso mínimo aceptado (kg)")
     peso_max_kg: float = Field(..., description="Peso máximo aceptado (kg)")
     margen_futuro_captura_min: int = Field(..., description="Minutos que tiempo_captura puede adelantarse al reloj del servidor")
-    zona_horaria_granja: str = Field(..., description="Zona IANA con que se interpretan las fechas sin zona")
+    zona_horaria_granja: str = Field(..., description="Zona IANA de la granja")
+    web_pesaje_foto_habilitado: bool = Field(..., description="Permite guardar pesajes de fotos subidas desde la web")
+    movil_pesaje_ia_persistir: bool = Field(..., description="Permite guardar estimaciones de IA desde móvil")
 
 
 class GMDDiariaItem(BaseModel):

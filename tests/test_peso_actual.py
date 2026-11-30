@@ -20,6 +20,9 @@ from app.models.pesaje import RegistroPeso, RegistroPesoIdempotencia
 from app.services.peso_actual import recalcular_peso_actual
 from tests.fakes import FakeSession, bearer, nuevo_animal, nuevo_corral, nuevo_usuario, token_acceso
 
+pytestmark = pytest.mark.usefixtures("persistencia_ia_habilitada")
+
+
 RECIENTE = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
 ANTIGUO = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
 

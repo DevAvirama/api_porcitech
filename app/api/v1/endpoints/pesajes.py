@@ -66,6 +66,8 @@ from app.vision.pipeline import (
 from app.vision.contrato import (
     FUENTE_CAMARA_RTSP,
     FUENTE_DAHUA_EN_VIVO,
+    FUENTE_MOVIL_N1,
+    FUENTE_WEB_UPLOAD,
     FUENTES_SUBIDA,
     MetadatosInvalidos,
     advertencia_peso,
@@ -315,15 +317,30 @@ async def _comprobaciones_previas(
     Si sigue adelante, cierra la transacción de lectura para no retenerla durante la
     inferencia; todo se repite (con `lock_id_local`) al persistir.
     """
+    reintento = await _reintento_vision(db, id_local, fuente)
+    if reintento is not None:
+        return reintento
+    await _validar_persistencia_vision(db, id_cerdo, corral_id, id_pesaje_bascula)
+    return None
+
+
+async def _reintento_vision(
+    db: AsyncSession, id_local: Optional[uuid.UUID], fuente: str
+) -> Optional[PesajeVisionResponse]:
     if id_local is not None:
         registro = await _buscar_pesaje_por_id_local(db, id_local)
         if registro is not None:
             return await _respuesta_vision_reintento(db, registro, fuente)
+    return None
+
+
+async def _validar_persistencia_vision(
+    db: AsyncSession, id_cerdo: uuid.UUID, corral_id: Optional[uuid.UUID], id_pesaje_bascula: Optional[uuid.UUID]
+) -> None:
     await _resolver_animal_y_corral(db, id_cerdo, corral_id)
     if id_pesaje_bascula is not None:
         await _validar_pesaje_bascula(db, id_pesaje_bascula, id_cerdo)
     await db.rollback()
-    return None
 
 
 async def _validar_pesaje_bascula(
@@ -741,6 +758,12 @@ async def estimar_peso_vision(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
+    va_a_persistir = persistir and id_cerdo is not None
+    if va_a_persistir:
+        reintento = await _reintento_vision(db, id_local, "archivo")
+        if reintento is not None:
+            return reintento
+
     if pixels_per_cm is not None and not (1.0 < pixels_per_cm <= 100.0):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="pixels_per_cm debe estar en (1, 100].")
 
@@ -756,18 +779,25 @@ async def estimar_peso_vision(
             "fuente_captura_invalida",
             f"fuente_captura debe ser una de: {', '.join(sorted(FUENTES_SUBIDA))}.",
         )
+    if va_a_persistir and (
+        (fuente_captura == FUENTE_WEB_UPLOAD and not settings.WEB_PESAJE_FOTO_HABILITADO)
+        or ((modo_movil or fuente_captura == FUENTE_MOVIL_N1) and not settings.MOVIL_PESAJE_IA_PERSISTIR)
+    ):
+        codigo = "persistencia_ia_deshabilitada"
+        raise ErrorConCodigo(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            codigo,
+            "El guardado de estimaciones por IA está deshabilitado para este canal. Use persistir=false para una vista previa.",
+            motivo_rechazo=codigo,
+        )
+
     try:
         metadatos = parsear_metadatos_captura(metadatos_captura)
     except MetadatosInvalidos as exc:
         raise ErrorConCodigo(status.HTTP_422_UNPROCESSABLE_ENTITY, "metadatos_captura_invalidos", str(exc))
 
-    va_a_persistir = bool(persistir and id_cerdo)
     if va_a_persistir:
-        previa = await _comprobaciones_previas(
-            db, id_local, "archivo", id_cerdo=id_cerdo, corral_id=corral_id, id_pesaje_bascula=id_pesaje_bascula
-        )
-        if previa is not None:
-            return previa
+        await _validar_persistencia_vision(db, id_cerdo, corral_id, id_pesaje_bascula)
 
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
@@ -1035,6 +1065,8 @@ async def obtener_limites_pesaje() -> LimitesPesajeResponse:
         peso_max_kg=PESO_MAX_KG,
         margen_futuro_captura_min=int(MARGEN_FUTURO_CAPTURA.total_seconds() // 60),
         zona_horaria_granja=settings.ZONA_HORARIA_GRANJA,
+        web_pesaje_foto_habilitado=settings.WEB_PESAJE_FOTO_HABILITADO,
+        movil_pesaje_ia_persistir=settings.MOVIL_PESAJE_IA_PERSISTIR,
     )
 
 

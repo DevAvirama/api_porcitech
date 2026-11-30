@@ -23,6 +23,9 @@ from app.schemas.pesaje import PesajeCamaraRTSPRequest, PesajeCapturaEnVivoReque
 from app.vision import pipeline
 from tests.fakes import RESULTADO_INFERENCIA, bearer, nuevo_animal, nuevo_corral, nuevo_usuario, token_acceso
 
+pytestmark = pytest.mark.usefixtures("persistencia_ia_habilitada")
+
+
 API = "/api/v1/pesajes"
 IMAGEN = {"file": ("cerdo.jpg", b"\xff\xd8\xff\xe0prueba", "image/jpeg")}
 LOGGER = "app.api.v1.endpoints.pesajes"
@@ -87,6 +90,8 @@ def test_endpoint_limites(client, escenario):
         "peso_max_kg": 500.0,
         "margen_futuro_captura_min": 10,
         "zona_horaria_granja": settings.ZONA_HORARIA_GRANJA,
+        "web_pesaje_foto_habilitado": settings.WEB_PESAJE_FOTO_HABILITADO,
+        "movil_pesaje_ia_persistir": settings.MOVIL_PESAJE_IA_PERSISTIR,
     }
 
 

@@ -26,6 +26,9 @@ from app.vision import pipeline
 from tests.fakes import bearer, nuevo_animal, nuevo_corral, nuevo_usuario, token_acceso
 from tests.golden.escenas import ESCENAS_POR_ID, ejecutar
 
+pytestmark = pytest.mark.usefixtures("persistencia_ia_habilitada")
+
+
 API = "/api/v1/pesajes"
 IMAGEN = {"file": ("cerdo.jpg", b"\xff\xd8\xff\xe0prueba", "image/jpeg")}
 FIJA = "dahua_principal"

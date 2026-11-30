@@ -73,8 +73,7 @@ class Settings(BaseSettings):
     FACTOR_OCUPACION_DORSAL: float = 0.76
 
     # =========================================================================
-    # Feature flags de visión (PLAN_MEJORAS §3). Los valores por defecto
-    # preservan la conducta actual.
+    # Feature flags de visión (PLAN_MEJORAS §3).
     # =========================================================================
     # V2 / Ola 5: sin referencia medida (ArUco/tablero en la imagen, o calibración de la
     # cámara fija) responder 422 `escala_no_determinable` en lugar de usar escala
@@ -88,12 +87,10 @@ class Settings(BaseSettings):
     # "no calibrado contra báscula". La función del pipeline sigue aceptando `xgb_model`
     # para laboratorio y modo sombra. Volver a encender solo con un modelo validado (E4).
     VISION_XGBOOST_HABILITADO: bool = False
-    # V11: pestaña de pesaje por foto subida en la web. Pasa a false en V11 y
-    # solo vuelve a true tras superar la puerta T2.
-    WEB_PESAJE_FOTO_HABILITADO: bool = True
-    # V11 / D3: el móvil guarda el peso estimado por IA como registro `vision_ai`.
-    # En false el móvil pasa a modo recolección (foto + peso de báscula).
-    MOVIL_PESAJE_IA_PERSISTIR: bool = True
+    # V11: las fotos subidas por web o móvil se pueden estimar como vista previa.
+    # Habilitar su persistencia después de superar la puerta T2.
+    WEB_PESAJE_FOTO_HABILITADO: bool = False
+    MOVIL_PESAJE_IA_PERSISTIR: bool = False
 
     # =========================================================================
     # Zona horaria de la granja (Ola 2 · D5, decisión E): las fechas de pesaje sin
