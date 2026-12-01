@@ -22,7 +22,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       POSTGRES_DB: ${POSTGRES_DB:-porcitech_db}
       TZ: America/Bogota
       PGTZ: America/Bogota
@@ -86,8 +86,8 @@ services:
       - MOVIL_PESAJE_IA_PERSISTIR=${MOVIL_PESAJE_IA_PERSISTIR:-false}
       - ZONA_HORARIA_GRANJA=${ZONA_HORARIA_GRANJA:-America/Bogota}
       - TZ=America/Bogota
-      - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@db:5432/porcitech_db}
-      - SECRET_KEY=${SECRET_KEY:?Defina SECRET_KEY en .env (openssl rand -hex 32)}
+      - DATABASE_URL=${DATABASE_URL:?Defina DATABASE_URL en .env}
+      - SECRET_KEY=${SECRET_KEY:?Defina SECRET_KEY en .env}
       - ENVIRONMENT=${ENVIRONMENT:-production}
       - CORS_ORIGINS=${CORS_ORIGINS:-["http://localhost:3000", "http://127.0.0.1:3000", "http://192.168.32.134:3000"]}
       - CORS_ORIGIN_REGEX=${CORS_ORIGIN_REGEX:-}
