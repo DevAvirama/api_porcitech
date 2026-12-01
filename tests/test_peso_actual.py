@@ -77,9 +77,23 @@ def test_bloquea_la_fila_del_animal_antes_de_leer_el_ultimo_pesaje():
     asyncio.run(recalcular_peso_actual(db, animal.id))
 
     sql = [str(s.compile(dialect=postgresql.dialect())) for s in db.sentencias]
-    assert "FROM animales" in sql[0] and sql[0].rstrip().endswith("FOR UPDATE"), sql[0]
+    assert "FROM animales" in sql[0] and sql[0].rstrip().endswith("FOR UPDATE OF animales"), sql[0]
     assert "FROM registro_pesos" in sql[1] and "ORDER BY registro_pesos.tiempo DESC" in sql[1], sql[1]
     assert "FOR UPDATE" not in sql[1]
+
+
+def test_incluye_el_pesaje_pendiente_con_autoflush_desactivado():
+    corral = nuevo_corral()
+    animal = nuevo_animal(corral)
+    pesaje = _pesaje(animal, corral, RECIENTE, 90.0)
+
+    class SesionSinAutoflush(FakeSession):
+        async def flush(self):
+            self.sembrar(pesaje)
+
+    db = SesionSinAutoflush()
+    db.sembrar(animal)
+    assert asyncio.run(recalcular_peso_actual(db, animal.id)) == Decimal("90.00")
 
 
 def test_usa_el_pesaje_mas_reciente_por_tiempo_no_el_ultimo_insertado():
@@ -137,8 +151,8 @@ def test_animal_inexistente_devuelve_none():
     assert asyncio.run(recalcular_peso_actual(FakeSession(), uuid.uuid4())) is None
 
 
-def test_conflicto_de_id_local_en_el_autoflush_del_recalculo_devuelve_el_ganador(monkeypatch):
-    """El primer INSERT sale en el autoflush del recálculo: el conflicto de PK puede saltar ahí."""
+def test_conflicto_de_id_local_en_el_flush_del_recalculo_devuelve_el_ganador(monkeypatch):
+    """El primer INSERT sale en el flush del recálculo: el conflicto de PK puede saltar ahí."""
     db = FakeSession()
     corral = nuevo_corral()
     animal = nuevo_animal(corral)

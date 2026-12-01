@@ -162,7 +162,7 @@ async def _confirmar_pesaje(
     """Recalcula `peso_actual_kg` (D4) y confirma la inserción.
 
     Si otra petición ganó la PK de `id_local`, devuelve su pesaje. El recálculo va dentro
-    del `try`: su autoflush es el primer INSERT y puede ser él quien dispare el conflicto.
+    del `try`: su flush es el primer INSERT y puede ser él quien dispare el conflicto.
     """
     try:
         await recalcular_peso_actual(db, id_cerdo)
