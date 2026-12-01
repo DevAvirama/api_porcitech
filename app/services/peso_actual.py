@@ -33,14 +33,16 @@ async def recalcular_peso_actual(db: AsyncSession, id_cerdo: uuid.UUID) -> Optio
     quedan excluidas del cálculo (CV13).
 
     Debe llamarse dentro de la transacción que inserta o borra el pesaje, después
-    de `add`/`delete` y antes del `COMMIT` (el autoflush envía el cambio pendiente).
+    de `add`/`delete` y antes del `COMMIT`.
     Devuelve el nuevo valor (`None` si el animal no tiene pesajes o no existe).
     """
-    res = await db.execute(select(Animal).where(Animal.id == id_cerdo).with_for_update())
+    res = await db.execute(select(Animal).where(Animal.id == id_cerdo).with_for_update(of=Animal))
     animal = res.scalars().first()
     if animal is None:
         return None
 
+    # La sesión usa autoflush=False. Enviar el pesaje antes de consultar el historial.
+    await db.flush()
     res = await db.execute(
         select(RegistroPeso)
         .where(RegistroPeso.id_cerdo == id_cerdo, RegistroPeso.id_pesaje_bascula.is_(None))
