@@ -141,6 +141,11 @@ def test_migracion_sobre_base_existente_con_duplicados_e_ia_vision():
 
             await conn.execute(sql)  # backfill D1 y contracción D6
             await conn.execute(sql)  # reinicio posterior
+
+            # El arranque de la API lee el esquema desde conexiones nuevas. La
+            # sesión anterior puede tener consultas preparadas con el OID del enum eliminado.
+            await conn.close()
+            conn = await asyncpg.connect(url)
             assert await conn.fetchval("SELECT enum_range(NULL::metodo_pesaje_enum)::text") == (
                 "{manual,vision_ai,bascula_digital}"
             )
