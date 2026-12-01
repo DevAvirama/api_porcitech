@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image, ImageOps, JpegImagePlugin, PngImagePlugin, UnidentifiedImageError
 from ultralytics import YOLO
 
+from app.vision import tablero
 from app.core.config import settings
 from app.core.limites_pesaje import PESO_MAX_KG
 
@@ -332,6 +333,7 @@ def detectar_marcador_aruco(
     tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
     diccionario_id: Optional[int] = None,
     dibujar: bool = True,
+    tablero_requerido: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Detecta un marcador fiducial ArUco (DICT_4X4_100 / DICT_4X4_50) en el fotograma
@@ -341,6 +343,22 @@ def detectar_marcador_aruco(
         return None
 
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    if tablero_requerido:
+        try:
+            medida = tablero.detectar_tablero(gray)
+        except tablero.TableroInvalido as exc:
+            raise RechazoVision("tablero_invalido", str(exc)) from exc
+        if medida is None:
+            raise RechazoVision("tablero_invalido", "Se requiere el tablero completo con los cuatro marcadores.")
+        ppc = medida["pixels_per_cm_medido"]
+        ids = np.array(list(tablero.ESQUINAS), np.int32)
+        if dibujar:
+            cv2.aruco.drawDetectedMarkers(frame, medida["esquinas_2d"].reshape(4, 1, 4, 2), ids)
+        esquinas = medida["esquinas_3d"]
+        lado_cm = float(np.linalg.norm(esquinas[1] - esquinas[0]))
+        return {**medida, "pixels_per_cm_base1280": ppc * DEFAULT_REF_WIDTH / frame.shape[1],
+                "marcador_id": int(ids[0]), "diccionario": tablero.DICCIONARIO,
+                "tamano_marcador_cm": lado_cm, "lado_px_promedio": lado_cm * ppc}
     detector_params = cv2.aruco.DetectorParameters()
 
     candidates = (
@@ -419,6 +437,7 @@ def resolver_escala(
     tamano_marcador_cm: float = DEFAULT_MARKER_SIZE_CM,
     dibujar: bool = True,
     camara_id: Optional[str] = None,
+    tablero_requerido: bool = False,
 ) -> EscalaResuelta:
     """Única fuente de la escala px/cm del pipeline (V1): `/vision`, capturas Dahua/RTSP y HUD.
 
@@ -432,7 +451,9 @@ def resolver_escala(
     nunca la usan.
     """
     alto, ancho = img.shape[:2]
-    resultado_aruco = detectar_marcador_aruco(img, tamano_marcador_cm=tamano_marcador_cm, dibujar=dibujar)
+    resultado_aruco = detectar_marcador_aruco(
+        img, tamano_marcador_cm=tamano_marcador_cm, dibujar=dibujar, tablero_requerido=tablero_requerido
+    )
     if resultado_aruco is not None:
         return EscalaResuelta(
             ppc_efectivo=float(resultado_aruco["pixels_per_cm_medido"]),
@@ -762,6 +783,7 @@ def analizar_fotograma(
     camara_id: Optional[str] = None,
     marcador_requerido: bool = False,
     img_anotada: Optional[np.ndarray] = None,
+    tablero_requerido: bool = False,
 ) -> Dict[str, Any]:
     """Núcleo único de la estimación (V5): lo usan `/vision`, las capturas Dahua/RTSP y el HUD.
 
@@ -780,6 +802,7 @@ def analizar_fotograma(
         img_anotada if img_anotada is not None else img_bgr,
         tamano_marcador_cm=tamano_marcador_cm,
         dibujar=img_anotada is not None,
+        tablero_requerido=tablero_requerido,
         camara_id=camara_id,
     )
     metodo_calibracion = escala.metodo
@@ -883,6 +906,7 @@ def ejecutar_inferencia_morfometrica_sync(
     angulo_vista: Optional[str] = "auto",
     camara_id: Optional[str] = None,
     marcador_requerido: bool = False,
+    tablero_requerido: bool = False,
 ) -> Dict[str, Any]:
     """Inferencia morfométrica de un fotograma con imagen anotada (`analizar_fotograma` + JPEG).
 
@@ -903,6 +927,7 @@ def ejecutar_inferencia_morfometrica_sync(
         camara_id=camara_id,
         marcador_requerido=marcador_requerido,
         img_anotada=img_anotada,
+        tablero_requerido=tablero_requerido,
     )
     principal = analisis["principal"]
 
