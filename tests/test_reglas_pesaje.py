@@ -23,6 +23,9 @@ from app.schemas.pesaje import PesajeCamaraRTSPRequest, PesajeCapturaEnVivoReque
 from app.vision import pipeline
 from tests.fakes import RESULTADO_INFERENCIA, bearer, nuevo_animal, nuevo_corral, nuevo_usuario, token_acceso
 
+pytestmark = pytest.mark.usefixtures("persistencia_ia_habilitada")
+
+
 API = "/api/v1/pesajes"
 IMAGEN = {"file": ("cerdo.jpg", b"\xff\xd8\xff\xe0prueba", "image/jpeg")}
 LOGGER = "app.api.v1.endpoints.pesajes"
@@ -87,6 +90,8 @@ def test_endpoint_limites(client, escenario):
         "peso_max_kg": 500.0,
         "margen_futuro_captura_min": 10,
         "zona_horaria_granja": settings.ZONA_HORARIA_GRANJA,
+        "web_pesaje_foto_habilitado": settings.WEB_PESAJE_FOTO_HABILITADO,
+        "movil_pesaje_ia_persistir": settings.MOVIL_PESAJE_IA_PERSISTIR,
     }
 
 
@@ -277,3 +282,17 @@ def test_reintento_de_id_local_se_resuelve_aunque_el_animal_ya_no_este_activo(cl
     resp = _manual(client, escenario, id_local=str(id_local))
     assert resp.status_code == 201, resp.text
     assert resp.json()["reintento"] is True and resp.json()["id_registro"] == str(previo.id_registro)
+
+
+def test_manual_rechaza_metodo_ia_vision_retirado(client, db, escenario):
+    resp = _manual(client, escenario, metodo="ia_vision")
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"][0]["loc"] == ["body", "metodo"]
+    assert _registros(db) == []
+
+
+@pytest.mark.parametrize("metodo", ["manual", "vision_ai", "bascula_digital"])
+def test_manual_conserva_metodos_canonicos(client, escenario, metodo):
+    resp = _manual(client, escenario, metodo=metodo)
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["metodo"] == metodo

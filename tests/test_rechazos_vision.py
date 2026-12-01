@@ -3,8 +3,7 @@ Ola 3 — Rechazos del pipeline de visión con `motivo_rechazo`.
 
 V2 / V-02, A-07, P0-2: con `VISION_REQUIERE_ESCALA_MEDIDA` encendida, sin escala medida
 (ArUco en la imagen o calibración de la cámara fija) la API responde 422
-`escala_no_determinable`: nunca la escala adaptativa (139/147/52 kg) ni la de fábrica ni un
-`pixels_per_cm` manual. Con la flag apagada (Ola 3) la conducta no cambia.
+`escala_no_determinable`. Con la flag apagada queda la escala de fábrica.
 
 V9 / V-09, P0-8, M-04: `marcador_requerido=true` hace fallar (422 `marcador_no_detectado`)
 en vez de degradar en silencio a otra escala; `tamano_marcador_cm` en (1, 100]; la
@@ -25,6 +24,9 @@ from app.models.pesaje import RegistroPeso, RegistroPesoIdempotencia
 from app.vision import pipeline
 from tests.fakes import bearer, nuevo_animal, nuevo_corral, nuevo_usuario, token_acceso
 from tests.golden.escenas import ESCENAS_POR_ID, ejecutar
+
+pytestmark = pytest.mark.usefixtures("persistencia_ia_habilitada")
+
 
 API = "/api/v1/pesajes"
 IMAGEN = {"file": ("cerdo.jpg", b"\xff\xd8\xff\xe0prueba", "image/jpeg")}
@@ -51,17 +53,17 @@ def _escena(eid, **kwargs):
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
-def test_flag_apagada_por_defecto_conserva_la_escala_adaptativa(flag_escala):
+def test_flag_apagada_usa_la_escala_de_fabrica(flag_escala):
     flag_escala(False)
     resultado = ejecutar(_escena("E08"))
-    assert resultado["metodo_calibracion"] == "adaptativo_movil"
+    assert resultado["metodo_calibracion"] == "fabrica_cenital"
 
 
 @pytest.mark.parametrize(
     ("eid", "kwargs"),
     [
-        pytest.param("E08", {}, id="movil-sin-marcador-adaptativo"),
-        pytest.param("E06", {}, id="pixels_per_cm-manual"),
+        pytest.param("E08", {}, id="foto-sin-marcador"),
+        pytest.param("E06", {}, id="camara-fija-sin-calibracion"),
         pytest.param("E07", {"camara_id": None}, id="calibracion-guardada-en-foto-subida"),
     ],
 )
@@ -102,7 +104,7 @@ def test_rechazo_antes_de_invocar_yolo(flag_escala, monkeypatch):
     monkeypatch.setattr(pipeline, "predict_yolo_safe", _yolo_prohibido)
     lienzo = np.full((720, 1280, 3), 90, dtype=np.uint8)
     with pytest.raises(pipeline.RechazoVision):
-        pipeline.ejecutar_inferencia_morfometrica_sync(model=None, img_bgr=lienzo, modo_movil=True)
+        pipeline.ejecutar_inferencia_morfometrica_sync(model=None, img_bgr=lienzo)
 
 
 @pytest.mark.parametrize(("eid", "codigo"), [("R01", "cerdo_en_borde"), ("R02", "area_insuficiente")])

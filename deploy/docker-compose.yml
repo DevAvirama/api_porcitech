@@ -81,6 +81,10 @@ services:
     ports:
       - "0.0.0.0:8000:8000"
     environment:
+      - VISION_REQUIERE_ESCALA_MEDIDA=${VISION_REQUIERE_ESCALA_MEDIDA:-true}
+      - WEB_PESAJE_FOTO_HABILITADO=${WEB_PESAJE_FOTO_HABILITADO:-false}
+      - MOVIL_PESAJE_IA_PERSISTIR=${MOVIL_PESAJE_IA_PERSISTIR:-false}
+      - ZONA_HORARIA_GRANJA=${ZONA_HORARIA_GRANJA:-America/Bogota}
       - TZ=America/Bogota
       - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@db:5432/porcitech_db}
       - SECRET_KEY=${SECRET_KEY:?Defina SECRET_KEY en .env (openssl rand -hex 32)}

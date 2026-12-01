@@ -7,7 +7,7 @@ ser idempotente y segura sobre una base de producción existente:
 - `registro_pesos_idempotencia`: tabla normal con PK `id_local` (la hipertabla no
   admite un índice único sin `tiempo`), rellenada solo al crearse, conservando el
   pesaje más antiguo si hay `id_local` repetidos;
-- `ia_vision` → `vision_ai` en los datos (el enum se contrae en la Ola 5).
+- `ia_vision` → `vision_ai` en los datos y contracción del enum (Ola 5).
 
 Las pruebas estáticas corren siempre. La de integración necesita
 `PORCITECH_TEST_DATABASE_URL` hacia un PostgreSQL + TimescaleDB DESECHABLE.
@@ -75,12 +75,10 @@ def test_relleno_de_idempotencia_solo_al_crear_la_tabla():
     assert re.search(r"DISTINCT\s+ON\s*\(\s*id_local\s*\)", bloque.group(1), re.I)
 
 
-def test_ia_vision_se_normaliza_a_vision_ai():
-    assert re.search(
-        r"UPDATE\s+registro_pesos\s+SET\s+metodo\s*=\s*'vision_ai'\s+WHERE\s+metodo\s*=\s*'ia_vision'",
-        _sin_comentarios(SQL),
-        re.IGNORECASE,
-    )
+def test_enum_sql_y_orm_solo_admiten_metodos_canonicos():
+    definiciones = re.findall(r"CREATE TYPE metodo_pesaje_enum AS ENUM \(([^)]+)\)", SQL)
+    assert definiciones == ["'manual', 'vision_ai', 'bascula_digital'"] * 2
+    assert RegistroPeso.__table__.c.metodo.type.enums == ["manual", "vision_ai", "bascula_digital"]
 
 
 def test_no_hay_indice_unico_de_id_local_en_la_hipertabla():
@@ -107,8 +105,11 @@ def test_migracion_sobre_base_existente_con_duplicados_e_ia_vision():
             await conn.execute(sql)  # base nueva
             await conn.execute(sql)  # reinicio: idempotente
 
-            # Simula una base de producción previa a la Ola 2: sin la tabla auxiliar,
-            # con id_local repetidos (C-04) y filas `ia_vision`.
+            assert await conn.fetchval("SELECT enum_range(NULL::metodo_pesaje_enum)::text") == (
+                "{manual,vision_ai,bascula_digital}"
+            )
+            # Reconstruye el enum anterior y simula además una instalación pendiente del backfill D1.
+            await conn.execute("ALTER TYPE metodo_pesaje_enum ADD VALUE 'ia_vision' BEFORE 'bascula_digital'")
             await conn.execute("DROP TABLE registro_pesos_idempotencia")
             corral = await conn.fetchval(
                 "INSERT INTO corrales (codigo, fase, capacidad_maxima)"
@@ -138,8 +139,17 @@ def test_migracion_sobre_base_existente_con_duplicados_e_ia_vision():
                     )
                 )
 
-            await conn.execute(sql)  # despliegue de la Ola 2
+            await conn.execute(sql)  # backfill D1 y contracción D6
             await conn.execute(sql)  # reinicio posterior
+
+            # El arranque de la API lee el esquema desde conexiones nuevas. La
+            # sesión anterior puede tener consultas preparadas con el OID del enum eliminado.
+            await conn.close()
+            conn = await asyncpg.connect(url)
+            assert await conn.fetchval("SELECT enum_range(NULL::metodo_pesaje_enum)::text") == (
+                "{manual,vision_ai,bascula_digital}"
+            )
+            assert await conn.fetchval("SELECT to_regtype('metodo_pesaje_enum_anterior') IS NULL")
             columnas = {
                 r["column_name"]: (r["data_type"], r["is_nullable"])
                 for r in await conn.fetch(

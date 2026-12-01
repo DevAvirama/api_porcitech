@@ -1,9 +1,7 @@
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Literal
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-
-from app.core.fechas import FechaPesaje
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class BoundingBoxSchema(BaseModel):
@@ -36,7 +34,6 @@ CORRAL_OPCIONAL = (
 class PesajeCamaraRTSPRequest(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
     corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
-    pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     tamano_marcador_cm: float = Field(10.0, gt=1.0, le=100.0)
     validar_bordes: bool = Field(
         False, description="Ignorado desde V8 (se acepta por compatibilidad): el borde se valida siempre"
@@ -57,7 +54,6 @@ class PesajeCapturaEnVivoRequest(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
     corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     persistir: bool = True
-    pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
     validar_bordes: bool = Field(
         False, description="Ignorado desde V8 (se acepta por compatibilidad): el borde se valida siempre"
     )
@@ -75,7 +71,6 @@ class DahuaStreamConfigRequest(BaseModel):
     camera_password: Optional[str] = Field(None, max_length=128)
     channel: Optional[int] = Field(None, ge=1, le=2)
     subtype: Optional[int] = Field(None, ge=0, le=1)
-    pixels_per_cm: Optional[float] = Field(None, gt=1.0, le=100.0)
 
 
 class DahuaLiveMetrics(BaseModel):
@@ -115,8 +110,8 @@ class PesajeVisionResponse(BaseModel):
     metodo_calibracion: str = Field(
         ...,
         description=(
-            "Siempre presente (V9): 'aruco_en_vivo' | 'aruco_guardado' | 'manual_parametro' | "
-            "'adaptativo_movil' | 'fabrica_cenital' | 'no_registrado' (reintento de un pesaje anterior a la Ola 2)"
+            "Siempre presente (V9): 'aruco_en_vivo' | 'aruco_guardado' | "
+            "'fabrica_cenital' (flag de escala apagada); un reintento puede traer un método histórico"
         ),
     )
     angulo_vista: Optional[str] = Field(None, description="Siempre 'cenital' (V6: las vistas lateral u oblicua se rechazan con 422)")
@@ -196,20 +191,27 @@ class PesajeDeleteResponse(BaseModel):
     mensaje: str
 
 
+MetodoPesaje = Literal["manual", "vision_ai", "bascula_digital"]
+
+
 class PesajeManualCreate(BaseModel):
     id_cerdo: UUID = Field(..., description="UUID del cerdo pesado")
     corral_id: Optional[UUID] = Field(None, description=CORRAL_OPCIONAL)
     peso_kg: float = Field(
         ..., gt=0, description="Peso en kg; el servidor admite PESO_MIN_KG–PESO_MAX_KG (GET /pesajes/limites)"
     )
-    metodo: Optional[str] = Field("manual", description="Método utilizado ('manual', 'bascula_digital' o 'vision_ai')")
-    tiempo: Optional[FechaPesaje] = Field(
+    metodo: Optional[MetodoPesaje] = Field("manual", description="Método de pesaje")
+    tiempo: Optional[datetime] = Field(
         None,
-        description="Marca de tiempo del pesaje en ISO 8601 con zona (por omisión, hora actual). "
-        "Sin zona se interpreta como hora local de la granja (ZONA_HORARIA_GRANJA).",
+        description="Marca de tiempo del pesaje en ISO 8601 con zona horaria obligatoria (por omisión, hora actual).",
     )
     observaciones: Optional[str] = Field(None, description="Observaciones adicionales")
     id_local: Optional[UUID] = Field(None, description="UUID v4 local para idempotencia offline")
+
+    @field_validator("metodo", mode="before")
+    @classmethod
+    def _normalizar_metodo(cls, valor: Any) -> Any:
+        return valor.strip().lower() if isinstance(valor, str) else valor
 
 
 class PesajeResponse(BaseModel):
@@ -218,7 +220,7 @@ class PesajeResponse(BaseModel):
     id_cerdo: UUID
     corral_id: UUID
     peso_kg: float
-    metodo: str
+    metodo: MetodoPesaje
     confianza_ia: Optional[float] = None
     area_cm2: Optional[float] = None
     largo_cm: Optional[float] = None
@@ -240,7 +242,9 @@ class LimitesPesajeResponse(BaseModel):
     peso_min_kg: float = Field(..., description="Peso mínimo aceptado (kg)")
     peso_max_kg: float = Field(..., description="Peso máximo aceptado (kg)")
     margen_futuro_captura_min: int = Field(..., description="Minutos que tiempo_captura puede adelantarse al reloj del servidor")
-    zona_horaria_granja: str = Field(..., description="Zona IANA con que se interpretan las fechas sin zona")
+    zona_horaria_granja: str = Field(..., description="Zona IANA de la granja")
+    web_pesaje_foto_habilitado: bool = Field(..., description="Permite guardar pesajes de fotos subidas desde la web")
+    movil_pesaje_ia_persistir: bool = Field(..., description="Permite guardar estimaciones de IA desde móvil")
 
 
 class GMDDiariaItem(BaseModel):

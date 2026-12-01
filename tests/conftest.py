@@ -19,6 +19,14 @@ def db():
 
 
 @pytest.fixture
+def persistencia_ia_habilitada(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "WEB_PESAJE_FOTO_HABILITADO", True)
+    monkeypatch.setattr(settings, "MOVIL_PESAJE_IA_PERSISTIR", True)
+
+
+@pytest.fixture
 def dahua(monkeypatch):
     """Sustituye toda la E/S de visión: cámara, RTSP, YOLO y archivo de calibración."""
     from app.api.v1.endpoints import pesajes

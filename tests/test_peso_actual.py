@@ -20,6 +20,9 @@ from app.models.pesaje import RegistroPeso, RegistroPesoIdempotencia
 from app.services.peso_actual import recalcular_peso_actual
 from tests.fakes import FakeSession, bearer, nuevo_animal, nuevo_corral, nuevo_usuario, token_acceso
 
+pytestmark = pytest.mark.usefixtures("persistencia_ia_habilitada")
+
+
 RECIENTE = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
 ANTIGUO = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -87,6 +90,23 @@ def test_usa_el_pesaje_mas_reciente_por_tiempo_no_el_ultimo_insertado():
 
     assert asyncio.run(recalcular_peso_actual(db, animal.id)) == Decimal("95.25")
     assert animal.peso_actual_kg == Decimal("95.25")
+
+
+@pytest.mark.parametrize("con_pesaje_bascula", [True, False])
+def test_ignora_la_estimacion_enlazada_a_bascula(con_pesaje_bascula):
+    db = FakeSession()
+    corral = nuevo_corral()
+    animal = nuevo_animal(corral)
+    bascula = _pesaje(animal, corral, ANTIGUO, 83.0)
+    evidencia = _pesaje(animal, corral, RECIENTE, 125.0, id_pesaje_bascula=bascula.id_registro)
+    evidencia.metodo = "vision_ai"
+    db.sembrar(animal, evidencia)
+    if con_pesaje_bascula:
+        db.sembrar(bascula)
+
+    esperado = Decimal("83.00") if con_pesaje_bascula else None
+    assert asyncio.run(recalcular_peso_actual(db, animal.id)) == esperado
+    assert animal.peso_actual_kg == esperado
 
 
 def test_redondea_a_dos_decimales():

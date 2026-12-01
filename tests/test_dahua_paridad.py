@@ -9,8 +9,6 @@ y si la captura rechazaría el fotograma, el HUD no muestra peso sino el mismo m
 
 YOLO se sustituye por las detecciones de las escenas doradas; no hay red ni hilos.
 """
-from dataclasses import replace
-
 import pytest
 
 import app.vision.dahua_stream as dahua_stream
@@ -105,30 +103,22 @@ def test_validar_bordes_false_en_la_captura_no_evita_el_rechazo(gestor, preparar
     img = preparar(ESCENAS_POR_ID["R01"])
     assert _hud(gestor, img)["motivo_rechazo"] == "cerdo_en_borde"
     with pytest.raises(pipeline.RechazoVision):
-        gestor.capture_snapshot(gestor.yolo_model, None, False)
+        gestor.capture_snapshot(gestor.yolo_model, validar_bordes=False)
 
 
 def test_hud_y_captura_no_usan_calibracion_con_otro_aspecto(gestor, preparar):
     escena = ESCENAS_POR_ID["E07"]
     img = preparar(escena, calibracion={"pixels_per_cm_base1280": 6.6, "resolucion_calibracion": "704x576"})
     metricas = _hud(gestor, img)
-    captura = gestor.capture_snapshot(gestor.yolo_model)
-    assert metricas["metodo_calibracion"] == captura["metodo_calibracion"] == "fabrica_cenital"
-    assert metricas["peso_estimado_kg"] == pytest.approx(captura["peso_estimado_kg"], rel=TOLERANCIA)
+    assert metricas["motivo_rechazo"] == "escala_no_determinable"
+    assert metricas["peso_estimado_kg"] is None
+    with pytest.raises(pipeline.RechazoVision) as info:
+        gestor.capture_snapshot(gestor.yolo_model)
+    assert info.value.codigo == metricas["motivo_rechazo"]
+    assert preparar.llamadas_yolo == []
 
 
-def test_override_de_stream_config_se_aplica_igual_en_hud_y_captura(gestor, preparar):
-    img = preparar(replace(ESCENAS_POR_ID["E07"], calibracion_guardada=None))
-    gestor.pixels_per_cm = 7.0
-    metricas = _hud(gestor, img)
-    captura = gestor.capture_snapshot(gestor.yolo_model)
-    assert metricas["metodo_calibracion"] == captura["metodo_calibracion"] == "manual_parametro"
-    assert metricas["peso_estimado_kg"] == pytest.approx(captura["peso_estimado_kg"], rel=TOLERANCIA)
-    # El override de la petición manda sobre el de /stream/config.
-    assert gestor.capture_snapshot(gestor.yolo_model, 6.0)["pixels_per_cm_utilizado"] == pytest.approx(6.0)
-
-
-def test_captura_fuerza_vista_cenital_sin_modo_movil_y_camara_fija(gestor, monkeypatch):
+def test_captura_fuerza_vista_cenital_y_camara_fija(gestor, monkeypatch):
     recibidos = {}
 
     def _inferir(**kwargs):
@@ -139,16 +129,13 @@ def test_captura_fuerza_vista_cenital_sin_modo_movil_y_camara_fija(gestor, monke
     monkeypatch.setattr(gestor, "obtener_fotograma", lambda *a, **k: object())
     gestor.capture_snapshot(gestor.yolo_model)
     assert recibidos["angulo_vista"] == "cenital"
-    assert recibidos["modo_movil"] is False
     assert recibidos["camara_id"] == settings.CAMARA_FIJA_ID
     assert recibidos["conf_threshold"] == 0.45
 
 
 def test_hud_sin_cerdo_busca_silueta(gestor, monkeypatch):
-    import numpy as np
-
     monkeypatch.setattr(pipeline, "predict_yolo_safe", lambda *a, **k: resultado_yolo_falso([]))
     monkeypatch.setattr(pipeline, "cargar_calibracion_persistente", lambda: None)
-    metricas = _hud(gestor, np.zeros((720, 1280, 3), dtype=np.uint8))
+    metricas = _hud(gestor, cargar_png(ESCENAS_POR_ID["E01"]))
     assert metricas["motivo_rechazo"] == "sin_deteccion"
     assert metricas["mensaje"] == "Buscando silueta dorsal de porcino..."

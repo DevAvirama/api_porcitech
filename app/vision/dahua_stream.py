@@ -50,7 +50,6 @@ class DahuaStreamManager:
         self.subtype: int = 0
         # Override manual de escala fijado por un administrador en /stream/config. La
         # calibración ArUco guardada NO se copia aquí (V3): se resuelve por fotograma.
-        self.pixels_per_cm: Optional[float] = None
         # Resolución (ancho, alto) del último fotograma leído; referencia de aspecto (V3).
         self.ultima_resolucion: Optional[Tuple[int, int]] = None
 
@@ -127,17 +126,6 @@ class DahuaStreamManager:
         with self._lock:
             return self._capturas_en_curso > 0
 
-    def _override_escala(self) -> Optional[float]:
-        """Override manual de /stream/config (admin); None = la escala la resuelve el pipeline."""
-        with self._lock:
-            ppc = self.pixels_per_cm
-        return float(ppc) if ppc and ppc > 0 else None
-
-    def limpiar_override_escala(self) -> None:
-        """Tras una calibración ArUco nueva, la escala vuelve a salir del archivo (V3)."""
-        with self._lock:
-            self.pixels_per_cm = None
-
     def update_config(
         self,
         ip: Optional[str] = None,
@@ -146,7 +134,6 @@ class DahuaStreamManager:
         password: Optional[str] = None,
         channel: Optional[int] = None,
         subtype: Optional[int] = None,
-        pixels_per_cm: Optional[float] = None,
     ):
         """Actualiza parámetros de red o canales y reinicia la conexión si hubo cambios de stream."""
         changed_stream = False
@@ -169,8 +156,6 @@ class DahuaStreamManager:
             if subtype is not None and subtype != self.subtype:
                 self.subtype = subtype
                 changed_stream = True
-            if pixels_per_cm and pixels_per_cm > 0:
-                self.pixels_per_cm = float(pixels_per_cm)
 
         if changed_stream and self._running:
             logger.info("Cambio de parámetros de streaming Dahua. Reiniciando hilo de captura...")
@@ -387,11 +372,9 @@ class DahuaStreamManager:
             analisis = analizar_fotograma(
                 self.yolo_model,
                 frame,
-                pixels_per_cm_override=self._override_escala(),
                 conf_threshold=CONF_INFERENCIA,
                 xgb_model=self.xgb_model,
                 angulo_vista="cenital",
-                modo_movil=False,
                 camara_id=settings.CAMARA_FIJA_ID,
                 img_anotada=img_anotada,
             )
@@ -560,7 +543,6 @@ class DahuaStreamManager:
     def capture_snapshot(
         self,
         model: Any,
-        pixels_per_cm_override: Optional[float] = None,
         validar_bordes: bool = False,
         channel: Optional[int] = None,
         subtype: Optional[int] = None,
@@ -573,7 +555,7 @@ class DahuaStreamManager:
         stream en vivo; el canal térmico se rechaza (RechazoVision `canal_termico`).
         """
         with self.pausa_inferencia_en_vivo():
-            return self._capture_snapshot(model, pixels_per_cm_override, validar_bordes, channel, subtype)
+            return self._capture_snapshot(model, validar_bordes, channel, subtype)
 
     def obtener_fotograma(self, channel: Optional[int] = None, subtype: Optional[int] = None) -> np.ndarray:
         """Fotograma fresco de la cámara fija sin tocar la configuración del stream en vivo (V10).
@@ -626,25 +608,20 @@ class DahuaStreamManager:
     def _capture_snapshot(
         self,
         model: Any,
-        pixels_per_cm_override: Optional[float],
         validar_bordes: bool,
         channel: Optional[int] = None,
         subtype: Optional[int] = None,
     ) -> Dict[str, Any]:
         frame_to_process = self.obtener_fotograma(channel, subtype)
 
-        # V5: mismos parámetros que el HUD. El override de la petición manda; si no viene, el
-        # de /stream/config (el mismo que usa el HUD); si tampoco, ArUco/calibración del pipeline.
-        override = pixels_per_cm_override if pixels_per_cm_override and pixels_per_cm_override > 0 else None
+        # V5: mismos parámetros y resolución de escala que el HUD.
         return ejecutar_inferencia_morfometrica_sync(
             model=model,
             img_bgr=frame_to_process,
-            pixels_per_cm_override=override if override is not None else self._override_escala(),
             conf_threshold=CONF_INFERENCIA,
             validar_bordes=validar_bordes,
             xgb_model=self.xgb_model,
             angulo_vista="cenital",
-            modo_movil=False,
             camara_id=settings.CAMARA_FIJA_ID,
         )
 

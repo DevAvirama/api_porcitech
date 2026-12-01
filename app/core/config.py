@@ -73,31 +73,24 @@ class Settings(BaseSettings):
     FACTOR_OCUPACION_DORSAL: float = 0.76
 
     # =========================================================================
-    # Feature flags de visión (PLAN_MEJORAS §3). Los valores por defecto
-    # preservan la conducta actual.
+    # Feature flags de visión (PLAN_MEJORAS §3).
     # =========================================================================
-    # V2 / Ola 5: sin referencia medida (ArUco/tablero en la imagen, o calibración de la
-    # cámara fija) responder 422 `escala_no_determinable` en lugar de usar escala
-    # adaptativa, de fábrica o un pixels_per_cm manual. Se consulta en cada inferencia
-    # (pipeline.ejecutar_inferencia_morfometrica_sync). Encender solo en la Ola 5, cuando
-    # la web ya no envíe pixels_per_cm (V4) y el móvil maneje el 422 (V9-MOV).
-    VISION_REQUIERE_ESCALA_MEDIDA: bool = False
+    # V2: sin referencia medida (ArUco en la imagen o calibración de la cámara fija)
+    # se devuelve 422 escala_no_determinable. En false se admite la escala de fábrica.
+    VISION_REQUIERE_ESCALA_MEDIDA: bool = True
     # V7 / V-04, C-03: el XGBoost de weights/ se entrenó con datos sintéticos generados por
     # la propia fórmula de Huxley (≈61 kg constantes por debajo de ~59 kg, satura en
     # ≈183 kg). Apagado en todos los entornos: el peso sale de Huxley con la advertencia
     # "no calibrado contra báscula". La función del pipeline sigue aceptando `xgb_model`
     # para laboratorio y modo sombra. Volver a encender solo con un modelo validado (E4).
     VISION_XGBOOST_HABILITADO: bool = False
-    # V11: pestaña de pesaje por foto subida en la web. Pasa a false en V11 y
-    # solo vuelve a true tras superar la puerta T2.
-    WEB_PESAJE_FOTO_HABILITADO: bool = True
-    # V11 / D3: el móvil guarda el peso estimado por IA como registro `vision_ai`.
-    # En false el móvil pasa a modo recolección (foto + peso de báscula).
-    MOVIL_PESAJE_IA_PERSISTIR: bool = True
+    # V11: las fotos subidas por web o móvil se pueden estimar como vista previa.
+    # Habilitar su persistencia después de superar la puerta T2.
+    WEB_PESAJE_FOTO_HABILITADO: bool = False
+    MOVIL_PESAJE_IA_PERSISTIR: bool = False
 
     # =========================================================================
-    # Zona horaria de la granja (Ola 2 · D5, decisión E): las fechas de pesaje sin
-    # zona se interpretan en esta zona (nombre IANA) en lugar de UTC.
+    # Zona IANA de la granja publicada en /pesajes/limites.
     # =========================================================================
     ZONA_HORARIA_GRANJA: str = "America/Bogota"
 

@@ -3,7 +3,7 @@
 Valores y reglas compartidos por los endpoints de `pesajes.py`:
 - `fuente_captura`: de dónde viene la imagen (se guarda en `registro_pesos`).
 - `escala_medida`: si la escala cm/px se midió para ESTA captura (o es la calibración
-  ArUco de la cámara fija), a diferencia de un valor de fábrica o adaptativo.
+  ArUco de la cámara fija), a diferencia de un valor de fábrica o de una escala histórica sin medición.
 - `version_modelo`: huella de los pesos YOLO/XGBoost que produjeron el peso.
 - `metadatos_captura`: objeto JSON pequeño con datos del dispositivo (focal, resolución…).
 """

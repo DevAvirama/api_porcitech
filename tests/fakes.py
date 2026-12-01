@@ -19,6 +19,7 @@ import numpy as np
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.dml import Delete
+from sqlalchemy.sql.elements import Null
 
 from app.core.security import create_password_reset_token, create_session_token
 from app.models.animal import Animal
@@ -124,10 +125,16 @@ class FakeSession:
         if entidad is None or descripciones[0].get("expr") is not entidad:
             return FakeResult([])
         filtros = _filtros(stmt)
+        campos_nulos = [
+            criterio.left.key
+            for criterio in stmt._where_criteria
+            if getattr(criterio, "operator", None) is operators.is_ and isinstance(criterio.right, Null)
+        ]
         filas = [
             obj for obj in self.objetos.get(entidad, [])
             if getattr(obj, "deleted_at", None) is None
             and all(_coincide(f, _valores_columnas(obj)) for f in filtros)
+            and all(getattr(obj, campo) is None for campo in campos_nulos)
         ]
         filas = _ordenar(filas, getattr(stmt, "_order_by_clauses", ()))
         limite = getattr(stmt, "_limit", None)
@@ -256,10 +263,9 @@ class FakeDahuaManager:
         self.llamadas_update_config: List[Dict[str, Any]] = []
         self.pausas = 0
         self.ultima_resolucion = None
-        self.overrides_limpiados = 0
         self.fotograma = np.zeros((720, 1280, 3), dtype=np.uint8)
         self.peticiones_fotograma: List[Dict[str, Any]] = []
-        self.capturas: List[Tuple[Any, ...]] = []
+        self.capturas: List[Dict[str, Any]] = []
 
     def set_model(self, *args: Any, **kwargs: Any) -> None:
         pass
@@ -271,9 +277,6 @@ class FakeDahuaManager:
 
     def update_config(self, **kwargs: Any) -> None:
         self.llamadas_update_config.append(kwargs)
-
-    def limpiar_override_escala(self) -> None:
-        self.overrides_limpiados += 1
 
     def obtener_fotograma(self, *args: Any, **kwargs: Any):
         self.peticiones_fotograma.append(kwargs)
@@ -297,7 +300,7 @@ class FakeDahuaManager:
         yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\xff\xd9\r\n"
 
     def capture_snapshot(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
-        self.capturas.append(args)
+        self.capturas.append(kwargs)
         return dict(RESULTADO_INFERENCIA)
 
 

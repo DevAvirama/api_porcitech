@@ -4,18 +4,20 @@ import logging
 import os
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
+from pydantic_core import PydanticCustomError
 from sqlalchemy import delete, desc, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.errores import ErrorConCodigo
-from app.core.fechas import MARGEN_FUTURO_CAPTURA, FechaCaptura
+from app.core.fechas import MARGEN_FUTURO_CAPTURA, exigir_zona_horaria, validar_no_futura
 from app.core.limites_pesaje import ESTADOS_ANIMAL_INACTIVOS, PESO_MAX_KG, PESO_MIN_KG, peso_en_rango
 from app.core.idempotency import lock_id_local
 from app.api.deps import (
@@ -66,6 +68,8 @@ from app.vision.pipeline import (
 from app.vision.contrato import (
     FUENTE_CAMARA_RTSP,
     FUENTE_DAHUA_EN_VIVO,
+    FUENTE_MOVIL_N1,
+    FUENTE_WEB_UPLOAD,
     FUENTES_SUBIDA,
     MetadatosInvalidos,
     advertencia_peso,
@@ -229,7 +233,7 @@ def _validar_peso(peso: float, *, estimado: bool = False) -> None:
     if estimado:
         detalle = (
             f"Peso estimado fuera de rango fisiológico ({peso} kg; admitido {PESO_MIN_KG}–{PESO_MAX_KG} kg). "
-            "No se persistió. Revise el factor de calibración pixels_per_cm o la altura de la cámara."
+            "Revise el marcador ArUco o la calibración de la cámara."
         )
     else:
         detalle = f"peso_kg debe estar entre {PESO_MIN_KG} y {PESO_MAX_KG} kg (recibido {peso})."
@@ -315,15 +319,30 @@ async def _comprobaciones_previas(
     Si sigue adelante, cierra la transacción de lectura para no retenerla durante la
     inferencia; todo se repite (con `lock_id_local`) al persistir.
     """
+    reintento = await _reintento_vision(db, id_local, fuente)
+    if reintento is not None:
+        return reintento
+    await _validar_persistencia_vision(db, id_cerdo, corral_id, id_pesaje_bascula)
+    return None
+
+
+async def _reintento_vision(
+    db: AsyncSession, id_local: Optional[uuid.UUID], fuente: str
+) -> Optional[PesajeVisionResponse]:
     if id_local is not None:
         registro = await _buscar_pesaje_por_id_local(db, id_local)
         if registro is not None:
             return await _respuesta_vision_reintento(db, registro, fuente)
+    return None
+
+
+async def _validar_persistencia_vision(
+    db: AsyncSession, id_cerdo: uuid.UUID, corral_id: Optional[uuid.UUID], id_pesaje_bascula: Optional[uuid.UUID]
+) -> None:
     await _resolver_animal_y_corral(db, id_cerdo, corral_id)
     if id_pesaje_bascula is not None:
         await _validar_pesaje_bascula(db, id_pesaje_bascula, id_cerdo)
     await db.rollback()
-    return None
 
 
 async def _validar_pesaje_bascula(
@@ -519,6 +538,14 @@ def _http_rechazo(exc: RechazoVision) -> ErrorConCodigo:
     )
 
 
+def _validar_sin_override_escala(campos: Mapping[str, Any]) -> None:
+    if "pixels_per_cm" in campos:
+        raise _http_rechazo(RechazoVision(
+            "pixels_per_cm_retirado",
+            "pixels_per_cm ya no se acepta. Use un marcador ArUco o la calibración de la cámara fija.",
+        ))
+
+
 def _http_503(exc: IANoDisponible) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -664,9 +691,6 @@ async def calibrar_con_aruco(
         operador=current_user.email,
         origen=origen,
     )
-    # V3: ya no se fija una escala global en el gestor; se descarta el override manual para
-    # que el HUD y las capturas lean la calibración nueva del archivo.
-    await asyncio.to_thread(dahua_stream_manager.limpiar_override_escala)
     # Auditoría de quién calibra (S3/A-02); el operador queda también en el JSON (V3).
     logger.warning(
         "Calibración ArUco aplicada por usuario=%s (%s, rol=%s) a la cámara %s (%s): %.3f px/cm, resolución=%s, marcador=%s",
@@ -715,7 +739,6 @@ async def estimar_peso_vision(
     file: UploadFile = File(..., description="Fotografía cenital (desde arriba) del cerdo completo"),
     id_cerdo: Optional[uuid.UUID] = Form(None),
     corral_id: Optional[uuid.UUID] = Form(None),
-    pixels_per_cm: Optional[float] = Form(None),
     tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM, gt=1.0, le=100.0, description="Lado del marcador ArUco en cm (1, 100]"),
     angulo_vista: str = Form(
         "auto",
@@ -728,9 +751,9 @@ async def estimar_peso_vision(
     ),
     persistir: bool = Form(True),
     id_local: Optional[uuid.UUID] = Form(None, description="UUID v4 del cliente para idempotencia (D1)"),
-    tiempo_captura: Optional[FechaCaptura] = Form(
+    tiempo_captura: Optional[datetime] = Form(
         None,
-        description="Hora de la captura en el dispositivo (ISO 8601 con zona; sin zona = hora de la granja). "
+        description="Hora de la captura en el dispositivo (ISO 8601 con zona horaria obligatoria). "
         "Más de 10 min en el futuro → 422 tiempo_captura_futuro.",
     ),
     fuente_captura: Optional[str] = Form(None, description="'web_upload' | 'movil_n1' (por omisión según modo_movil)"),
@@ -741,8 +764,27 @@ async def estimar_peso_vision(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
-    if pixels_per_cm is not None and not (1.0 < pixels_per_cm <= 100.0):
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="pixels_per_cm debe estar en (1, 100].")
+    va_a_persistir = persistir and id_cerdo is not None
+    if va_a_persistir:
+        reintento = await _reintento_vision(db, id_local, "archivo")
+        if reintento is not None:
+            return reintento
+
+    formulario = await request.form()
+    if tiempo_captura is not None:
+        exigir_zona_horaria(tiempo_captura, "tiempo_captura")
+        try:
+            validar_no_futura(tiempo_captura, "tiempo_captura")
+        except PydanticCustomError as exc:
+            raise RequestValidationError([{
+                "type": exc.type,
+                "loc": ("body", "tiempo_captura"),
+                "msg": str(exc),
+                "input": formulario.get("tiempo_captura"),
+                "ctx": exc.context,
+            }]) from exc
+
+    _validar_sin_override_escala(formulario)
 
     try:
         normalizar_angulo_vista(angulo_vista)  # V6: rechazo inmediato, sin leer la imagen ni invocar YOLO
@@ -756,18 +798,25 @@ async def estimar_peso_vision(
             "fuente_captura_invalida",
             f"fuente_captura debe ser una de: {', '.join(sorted(FUENTES_SUBIDA))}.",
         )
+    if va_a_persistir and (
+        (fuente_captura == FUENTE_WEB_UPLOAD and not settings.WEB_PESAJE_FOTO_HABILITADO)
+        or ((modo_movil or fuente_captura == FUENTE_MOVIL_N1) and not settings.MOVIL_PESAJE_IA_PERSISTIR)
+    ):
+        codigo = "persistencia_ia_deshabilitada"
+        raise ErrorConCodigo(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            codigo,
+            "El guardado de estimaciones por IA está deshabilitado para este canal. Use persistir=false para una vista previa.",
+            motivo_rechazo=codigo,
+        )
+
     try:
         metadatos = parsear_metadatos_captura(metadatos_captura)
     except MetadatosInvalidos as exc:
         raise ErrorConCodigo(status.HTTP_422_UNPROCESSABLE_ENTITY, "metadatos_captura_invalidos", str(exc))
 
-    va_a_persistir = bool(persistir and id_cerdo)
     if va_a_persistir:
-        previa = await _comprobaciones_previas(
-            db, id_local, "archivo", id_cerdo=id_cerdo, corral_id=corral_id, id_pesaje_bascula=id_pesaje_bascula
-        )
-        if previa is not None:
-            return previa
+        await _validar_persistencia_vision(db, id_cerdo, corral_id, id_pesaje_bascula)
 
     model = _obtener_modelo(request)
     xgb_model = getattr(request.app.state, "xgb_model", None)
@@ -776,13 +825,9 @@ async def estimar_peso_vision(
         ejecutar_inferencia_morfometrica_sync,
         model,
         img_bgr,
-        pixels_per_cm,
-        0.45,
-        False,
-        xgb_model,
-        tamano_marcador_cm,
-        angulo_vista,
-        modo_movil,
+        xgb_model=xgb_model,
+        tamano_marcador_cm=tamano_marcador_cm,
+        angulo_vista=angulo_vista,
         marcador_requerido=marcador_requerido,
     )
 
@@ -829,8 +874,7 @@ async def live_stream_dahua(
     subtype: int = Query(0, ge=0, le=1, description="Subtipo (0=Principal 1080P, 1=Substream fluido)"),
     current_user: Usuario = Depends(get_usuario_stream),
 ):
-    # Un GET de lectura no modifica la calibración global (S3/A-02): `pixels_per_cm` ya no se
-    # acepta aquí (FastAPI ignora el parámetro si un cliente viejo lo sigue enviando).
+    _validar_sin_override_escala(request.query_params)
     model = getattr(request.app.state, "yolo_model", None) or getattr(request.app.state, "model", None)
     xgb_model = getattr(request.app.state, "xgb_model", None)
     if model and dahua_stream_manager.yolo_model is None:
@@ -879,14 +923,15 @@ async def get_stream_status(
     summary="Actualizar configuración de la cámara Dahua",
 )
 async def update_stream_config(
+    request: Request,
     payload: DahuaStreamConfigRequest,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(SOLO_ADMIN),
 ):
+    _validar_sin_override_escala(await request.json())
     logger.warning(
-        "Configuración de stream Dahua modificada por usuario=%s (%s): canal=%s subtipo=%s ip=%s ppc=%s",
-        current_user.id, current_user.email, payload.channel, payload.subtype,
-        payload.camera_ip, payload.pixels_per_cm,
+        "Configuración de stream Dahua modificada por usuario=%s (%s): canal=%s subtipo=%s ip=%s",
+        current_user.id, current_user.email, payload.channel, payload.subtype, payload.camera_ip,
     )
     safe_ip = await _validar_camara(payload.camera_ip) if payload.camera_ip else None
     await asyncio.to_thread(
@@ -897,7 +942,6 @@ async def update_stream_config(
         password=payload.camera_password,
         channel=payload.channel,
         subtype=payload.subtype,
-        pixels_per_cm=payload.pixels_per_cm,
     )
     status_data = await asyncio.to_thread(dahua_stream_manager.get_status)
     return {"message": "Configuración de streaming actualizada", "status": status_data}
@@ -916,6 +960,7 @@ async def capturar_peso_en_vivo(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
+    _validar_sin_override_escala(await request.json())
     if payload.channel == CANAL_TERMICO:
         raise _http_rechazo(RechazoVision("canal_termico", MENSAJE_CANAL_TERMICO))
 
@@ -935,10 +980,9 @@ async def capturar_peso_en_vivo(
         resultado = await ejecutor_ia.ejecutar(
             dahua_stream_manager.capture_snapshot,
             model,
-            payload.pixels_per_cm,
-            payload.validar_bordes,
-            payload.channel,
-            payload.subtype,
+            validar_bordes=payload.validar_bordes,
+            channel=payload.channel,
+            subtype=payload.subtype,
         )
     except IANoDisponible as exc:
         raise _http_503(exc)
@@ -970,6 +1014,7 @@ async def estimar_peso_camara_rtsp(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeVisionResponse:
 
+    _validar_sin_override_escala(await request.json())
     # S4/A-03: solo la cámara configurada en el servidor (el cliente ya no envía rtsp_url).
     rtsp_url = (settings.DAHUA_RTSP_URL or os.getenv("V380_RTSP_URL") or "").strip()
     if not rtsp_url:
@@ -1005,11 +1050,9 @@ async def estimar_peso_camara_rtsp(
         ejecutar_inferencia_morfometrica_sync,
         model,
         frame_bgr,
-        payload.pixels_per_cm,
-        0.45,
-        payload.validar_bordes,
-        xgb_model,
-        payload.tamano_marcador_cm,
+        validar_bordes=payload.validar_bordes,
+        xgb_model=xgb_model,
+        tamano_marcador_cm=payload.tamano_marcador_cm,
         camara_id=settings.CAMARA_FIJA_ID,
     )
 
@@ -1035,6 +1078,8 @@ async def obtener_limites_pesaje() -> LimitesPesajeResponse:
         peso_max_kg=PESO_MAX_KG,
         margen_futuro_captura_min=int(MARGEN_FUTURO_CAPTURA.total_seconds() // 60),
         zona_horaria_granja=settings.ZONA_HORARIA_GRANJA,
+        web_pesaje_foto_habilitado=settings.WEB_PESAJE_FOTO_HABILITADO,
+        movil_pesaje_ia_persistir=settings.MOVIL_PESAJE_IA_PERSISTIR,
     )
 
 
@@ -1110,6 +1155,9 @@ async def create_pesaje_manual(
     current_user: Usuario = Depends(get_current_user),
 ) -> PesajeResponse:
 
+    if pesaje_in.tiempo is not None:
+        exigir_zona_horaria(pesaje_in.tiempo, "tiempo")
+
     if pesaje_in.id_local:
         await lock_id_local(db, pesaje_in.id_local)
         existente = await _buscar_pesaje_por_id_local(db, pesaje_in.id_local)
@@ -1122,13 +1170,7 @@ async def create_pesaje_manual(
 
     # 3. Formatear y persistir registro en TimescaleDB
     tiempo_pesaje = pesaje_in.tiempo or datetime.now(timezone.utc)
-    raw_metodo = (pesaje_in.metodo or "manual").strip().lower()
-    if raw_metodo == "ia_vision":
-        metodo_val = "vision_ai"
-    elif raw_metodo in ("manual", "bascula_digital", "vision_ai"):
-        metodo_val = raw_metodo
-    else:
-        metodo_val = "manual"
+    metodo_val = pesaje_in.metodo or "manual"
     nuevo_id = uuid.uuid4()
 
     nuevo_registro = RegistroPeso(
@@ -1181,7 +1223,7 @@ async def _respuesta_manual_reintento(db: AsyncSession, registro: RegistroPeso) 
         id_cerdo=registro.id_cerdo,
         corral_id=registro.corral_id,
         peso_kg=float(registro.peso_kg),
-        metodo="vision_ai" if registro.metodo == "ia_vision" else registro.metodo,
+        metodo=registro.metodo,
         confianza_ia=float(registro.confianza_ia) if registro.confianza_ia is not None else None,
         area_cm2=float(registro.area_cm2) if registro.area_cm2 is not None else None,
         largo_cm=float(registro.largo_cm) if registro.largo_cm is not None else None,

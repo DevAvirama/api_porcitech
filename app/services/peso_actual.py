@@ -27,7 +27,10 @@ def _a_decimal(peso_kg) -> Decimal:
 
 
 async def recalcular_peso_actual(db: AsyncSession, id_cerdo: uuid.UUID) -> Optional[Decimal]:
-    """Fija `peso_actual_kg` del animal con su pesaje más reciente por `tiempo`.
+    """Fija `peso_actual_kg` con el pesaje principal más reciente por `tiempo`.
+
+    Las estimaciones con `id_pesaje_bascula` son evidencia de otra medición y
+    quedan excluidas del cálculo (CV13).
 
     Debe llamarse dentro de la transacción que inserta o borra el pesaje, después
     de `add`/`delete` y antes del `COMMIT` (el autoflush envía el cambio pendiente).
@@ -40,7 +43,7 @@ async def recalcular_peso_actual(db: AsyncSession, id_cerdo: uuid.UUID) -> Optio
 
     res = await db.execute(
         select(RegistroPeso)
-        .where(RegistroPeso.id_cerdo == id_cerdo)
+        .where(RegistroPeso.id_cerdo == id_cerdo, RegistroPeso.id_pesaje_bascula.is_(None))
         .order_by(desc(RegistroPeso.tiempo), desc(RegistroPeso.created_at))
         .limit(1)
     )

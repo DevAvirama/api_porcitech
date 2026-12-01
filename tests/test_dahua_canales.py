@@ -54,8 +54,8 @@ def test_captura_no_cambia_la_configuracion_del_stream(client, headers, dahua, c
     resp = _capturar(client, headers, channel=canal, subtype=subtipo)
     assert resp.status_code == 200, resp.text
     assert dahua.llamadas_update_config == []
-    (args,) = dahua.capturas
-    assert args[-2:] == (canal, subtipo)
+    (captura,) = dahua.capturas
+    assert (captura["channel"], captura["subtype"]) == (canal, subtipo)
 
 
 def test_rechazo_canal_termico_dentro_de_la_captura_da_422(client, headers, dahua, monkeypatch):

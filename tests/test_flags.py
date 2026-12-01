@@ -1,7 +1,6 @@
 """Feature flags de visión (PLAN_MEJORAS §3, tarea 0.5).
 
-Los valores por defecto deben preservar la conducta actual hasta que V2/V11 las
-enciendan. `_env_file=None` evita que un `.env` local altere la prueba.
+`_env_file=None` evita que un `.env` local altere la prueba.
 """
 import pytest
 
@@ -22,11 +21,11 @@ def sin_flags_en_entorno(monkeypatch):
     return monkeypatch
 
 
-def test_valores_por_defecto_preservan_conducta_actual(sin_flags_en_entorno):
+def test_valores_por_defecto_de_vision(sin_flags_en_entorno):
     s = Settings(_env_file=None)
-    assert s.VISION_REQUIERE_ESCALA_MEDIDA is False
-    assert s.WEB_PESAJE_FOTO_HABILITADO is True
-    assert s.MOVIL_PESAJE_IA_PERSISTIR is True
+    assert s.VISION_REQUIERE_ESCALA_MEDIDA is True
+    assert s.WEB_PESAJE_FOTO_HABILITADO is False
+    assert s.MOVIL_PESAJE_IA_PERSISTIR is False
     # V7 (Ola 3): XGBoost apagado en todos los entornos.
     assert s.VISION_XGBOOST_HABILITADO is False
 

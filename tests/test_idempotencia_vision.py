@@ -22,6 +22,9 @@ from app.api.v1.endpoints import pesajes
 from app.models.pesaje import RegistroPeso, RegistroPesoIdempotencia
 from tests.fakes import bearer, nuevo_animal, nuevo_corral, nuevo_usuario, token_acceso
 
+pytestmark = pytest.mark.usefixtures("persistencia_ia_habilitada")
+
+
 URL = "/api/v1/pesajes/vision"
 IMAGEN = {"file": ("cerdo.jpg", b"\xff\xd8\xff\xe0prueba", "image/jpeg")}
 

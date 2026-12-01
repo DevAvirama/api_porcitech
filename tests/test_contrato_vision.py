@@ -19,6 +19,9 @@ from app.models.pesaje import RegistroPeso, RegistroPesoIdempotencia
 from app.vision import contrato
 from tests.fakes import RESULTADO_INFERENCIA, bearer, nuevo_animal, nuevo_corral, nuevo_usuario, token_acceso
 
+pytestmark = pytest.mark.usefixtures("persistencia_ia_habilitada")
+
+
 URL = "/api/v1/pesajes/vision"
 IMAGEN = {"file": ("cerdo.jpg", b"\xff\xd8\xff\xe0prueba", "image/jpeg")}
 
@@ -140,11 +143,15 @@ def test_capturar_en_vivo_registra_fuente_dahua_y_escala_guardada(client, db, es
     assert registro.fuente_captura == "dahua_en_vivo" and registro.metodo_calibracion == "aruco_guardado"
 
 
-def test_reintento_devuelve_los_campos_nuevos_guardados(client, db, escenario, inferencia):
+def test_reintento_devuelve_los_campos_nuevos_guardados(client, db, escenario, inferencia, monkeypatch):
     inferencia["resultado"]["metodo_calibracion"] = "aruco_en_vivo"
     id_local = str(uuid.uuid4())
     r1 = _enviar(client, escenario, id_local=id_local, modo_movil="true")
-    r2 = _enviar(client, escenario, id_local=id_local, modo_movil="true")
+    assert r1.status_code == 200, r1.text
+    monkeypatch.setattr(pesajes.settings, "MOVIL_PESAJE_IA_PERSISTIR", False)
+    r2 = _enviar(
+        client, escenario, id_local=id_local, modo_movil="true", tiempo_captura="2026-10-01T20:00:00"
+    )
     assert r2.status_code == 200, r2.text
     c1, c2 = r1.json(), r2.json()
     assert c2["reintento"] is True and inferencia["llamadas"] == 1
@@ -224,7 +231,8 @@ def test_id_pesaje_bascula_invalido_es_422_sin_invocar_yolo(client, db, escenari
     assert inferencia["llamadas"] == 0 and _registros(db) == []
 
 
-def test_pesaje_anulado_lleva_codigo(client, db, escenario, inferencia):
+def test_pesaje_anulado_lleva_codigo(client, db, escenario, inferencia, monkeypatch):
+    monkeypatch.setattr(pesajes.settings, "WEB_PESAJE_FOTO_HABILITADO", False)
     id_local = uuid.uuid4()
     db.sembrar(
         RegistroPesoIdempotencia(
@@ -249,11 +257,27 @@ def test_peso_fuera_de_rango_lleva_codigo(client, db, escenario, inferencia):
     assert _registros(db) == []
 
 
-def test_errores_http_existentes_conservan_su_formato(client, escenario):
-    """Los HTTPException sin código siguen devolviendo solo `detail`."""
-    resp = client.post(URL, files=IMAGEN, data={"pixels_per_cm": "500"}, headers=escenario["headers"])
-    assert resp.status_code == 422
-    assert resp.json() == {"detail": "pixels_per_cm debe estar en (1, 100]."}
+@pytest.mark.parametrize("valor", ["7.0", "500", "no-numérico", ""])
+def test_vision_rechaza_el_campo_retirado_pixels_per_cm(client, escenario, inferencia, valor):
+    resp = _enviar(client, escenario, pixels_per_cm=valor, persistir="false")
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["codigo"] == resp.json()["motivo_rechazo"] == "pixels_per_cm_retirado"
+    assert "ArUco" in resp.json()["detail"]
+    assert inferencia["llamadas"] == 0
+
+
+@pytest.mark.parametrize("ruta", ["capturar-en-vivo", "camara-rtsp", "stream/config"])
+def test_dahua_rechaza_el_campo_retirado_pixels_per_cm(client, db, escenario, dahua, ruta):
+    admin = nuevo_usuario("administrador")
+    db.sembrar(admin)
+    resp = client.post(
+        f"/api/v1/pesajes/{ruta}",
+        json={"id_cerdo": str(escenario["animal"].id), "pixels_per_cm": 7.0},
+        headers=bearer(token_acceso(admin)),
+    )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["codigo"] == "pixels_per_cm_retirado"
+    assert not dahua.capturas and not dahua.llamadas_update_config
 
 
 # ---------------------------------------------------------------------------
@@ -298,3 +322,55 @@ def test_parsear_metadatos_captura_acepta_vacio_y_objeto_plano():
     assert contrato.parsear_metadatos_captura("  ") is None
     datos = {"focal_mm": 4.2, "modelo": "Pixel 7", "hdr": False, "iso": None}
     assert contrato.parsear_metadatos_captura(json.dumps(datos)) == datos
+
+
+@pytest.mark.parametrize(
+    ("web", "movil", "campos", "permitido"),
+    [
+        (False, True, {}, False),
+        (True, False, {}, True),
+        (False, True, {"fuente_captura": "web_upload"}, False),
+        (True, False, {"modo_movil": "true"}, False),
+        (False, True, {"modo_movil": "true"}, True),
+        (True, False, {"fuente_captura": "movil_n1"}, False),
+        (True, False, {"fuente_captura": "web_upload", "modo_movil": "true"}, False),
+    ],
+)
+def test_v11_persistencia_por_canal(client, db, escenario, inferencia, monkeypatch, web, movil, campos, permitido):
+    monkeypatch.setattr(pesajes.settings, "WEB_PESAJE_FOTO_HABILITADO", web)
+    monkeypatch.setattr(pesajes.settings, "MOVIL_PESAJE_IA_PERSISTIR", movil)
+    resp = _enviar(client, escenario, **campos)
+    if permitido:
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["persistido"] is True
+        assert len(_registros(db)) == inferencia["llamadas"] == 1
+    else:
+        assert resp.status_code == 422, resp.text
+        cuerpo = resp.json()
+        assert cuerpo["codigo"] == cuerpo["motivo_rechazo"] == "persistencia_ia_deshabilitada"
+        assert "persistir=false" in cuerpo["detail"]
+        assert _registros(db) == []
+        assert inferencia["llamadas"] == 0
+
+
+@pytest.mark.parametrize("fuente", ["web_upload", "movil_n1"])
+def test_v11_vista_previa_disponible_con_flags_apagadas(client, db, escenario, monkeypatch, fuente):
+    monkeypatch.setattr(pesajes.settings, "WEB_PESAJE_FOTO_HABILITADO", False)
+    monkeypatch.setattr(pesajes.settings, "MOVIL_PESAJE_IA_PERSISTIR", False)
+    resp = _enviar(client, escenario, fuente_captura=fuente, persistir="false")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["persistido"] is False
+    assert _registros(db) == []
+
+
+def test_v11_no_restringe_captura_dahua(client, db, escenario, monkeypatch):
+    monkeypatch.setattr(pesajes.settings, "WEB_PESAJE_FOTO_HABILITADO", False)
+    monkeypatch.setattr(pesajes.settings, "MOVIL_PESAJE_IA_PERSISTIR", False)
+    resp = client.post(
+        "/api/v1/pesajes/capturar-en-vivo",
+        json={"id_cerdo": str(escenario["animal"].id)},
+        headers=escenario["headers"],
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["persistido"] is True
+    assert _registros(db)[0].fuente_captura == "dahua_en_vivo"
