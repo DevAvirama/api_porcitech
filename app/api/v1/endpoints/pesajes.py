@@ -619,6 +619,7 @@ def _resolucion_referencia_camara_fija() -> Tuple[int, int]:
 )
 async def calibrar_con_aruco(
     file: Optional[UploadFile] = File(None, description="Foto cenital de la cámara fija con el marcador ArUco visible"),
+    tablero_requerido: bool = Form(False, description="Exigir las 16 esquinas del tablero CV1"),
     tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM, gt=1.0, le=100.0),
     camara_id: Optional[str] = Form(None, description="Cámara fija que se calibra (por omisión CAMARA_FIJA_ID)"),
     desde_camara: bool = Form(False, description="true: el servidor captura el fotograma de la cámara fija (sin file)"),
@@ -668,7 +669,10 @@ async def calibrar_con_aruco(
                 f"({referencia[0]}x{referencia[1]}). Calibre con un fotograma de esa cámara o use desde_camara=true.",
             )
 
-    resultado = await asyncio.to_thread(detectar_marcador_aruco, frame, tamano_marcador_cm, None, True)
+    try:
+        resultado = await asyncio.to_thread(detectar_marcador_aruco, frame, tamano_marcador_cm, None, True, tablero_requerido)
+    except RechazoVision as exc:
+        raise _http_rechazo(exc) from exc
     if resultado is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -678,6 +682,7 @@ async def calibrar_con_aruco(
             ),
         )
 
+    tamano_marcador_cm = resultado.get("tamano_marcador_cm", tamano_marcador_cm)
     alto, ancho = frame.shape[:2]
     resolucion_str = f"{ancho}x{alto}"
     datos_guardados = await asyncio.to_thread(
@@ -739,6 +744,7 @@ async def estimar_peso_vision(
     file: UploadFile = File(..., description="Fotografía cenital (desde arriba) del cerdo completo"),
     id_cerdo: Optional[uuid.UUID] = Form(None),
     corral_id: Optional[uuid.UUID] = Form(None),
+    tablero_requerido: bool = Form(False, description="Exigir las 16 esquinas del tablero CV1"),
     tamano_marcador_cm: float = Form(DEFAULT_MARKER_SIZE_CM, gt=1.0, le=100.0, description="Lado del marcador ArUco en cm (1, 100]"),
     angulo_vista: str = Form(
         "auto",
@@ -829,6 +835,7 @@ async def estimar_peso_vision(
         tamano_marcador_cm=tamano_marcador_cm,
         angulo_vista=angulo_vista,
         marcador_requerido=marcador_requerido,
+        tablero_requerido=tablero_requerido,
     )
 
     captura = _captura(
